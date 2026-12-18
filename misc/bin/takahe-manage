@@ -1,2 +1,0 @@
-#!/bin/sh
-cd /takahe && exec ${TAKAHE_VENV}/bin/python manage.py $@

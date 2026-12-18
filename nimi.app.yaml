@@ -1,0 +1,78 @@
+schema_version: 2
+app_id: io.github.nimiplatform.neodb
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+locales:
+  en:
+    display_name: NeoDB
+    summary: Mark the books, movies, TV series, music albums, games, and podcasts you love with 10-point ratings, reading notes, curated book-club collections, Year-in-Culture charts, portable exports, and an on-demand AI Cultural Critic.
+  zh:
+    display_name: NeoDB 书影音游文化志
+    summary: 本地优先的个人书影音游播客文化书架，支持想看/在看/看过/搁置标记、10 分制半星评分、短评与长评笔记、豆列式策展收藏、年度文化统计图表、多格式导入导出与按需 AI 文化评论家。
+surface_tone: auto
+access_mode: guest-preview
+public_slug: neodb
+routing_mode: spa
+app_access:
+  - runtime.consume
+  - integration.provide
+ai_slots:
+  - slot_id: culture_critic
+    capability_contract: text.generate
+    label: AI Cultural Critic
+    description: Analyzes your highest-rated books, movies, TV series, albums, games, and podcasts to recommend tailored deep cuts and craft NeoDB reviews or reading-club discussion questions.
+    required: true
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4485
+  web:
+    command: pnpm run dev:web
+    local_port: 4485
+safety_profile:
+  intended_audience: general
+  content_descriptors: []
+  ai:
+    direct_interaction: true
+    interaction_notice: present
+    risk_features: []
+    subject_notice: not-applicable
+    outputs:
+      - modality: text
+        exposure: in-app-only
+        publication_control: not-applicable
+        in_product_notice: present
+        export_visible_marking: not-applicable
+        machine_readable_marking: absent
+  data_practices:
+    publisher_direct_external_network: false
+    telemetry: []
+    third_party_account: none
+    user_content_sharing: none
+    commercial_features: []
+    sensitive_data_categories: []
+  high_impact_decision_uses: []
+metadata:
+  icon: assets/icon.png
+  author: NeoDB contributors; Nimi adaptation contributors
+  homepage_url: https://github.com/nimiplatform/neodb
+  support_url: https://github.com/nimiplatform/neodb/issues

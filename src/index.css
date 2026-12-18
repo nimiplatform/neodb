@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --neodb-paper: #FAF6F0;
+    --neodb-parchment: #F3ECE1;
+    --neodb-card: #FFFFFF;
+    --neodb-ink: #1D242B;
+    --neodb-indigo: #083B66;
+    --neodb-terracotta: #D9644A;
+    --neodb-sage: #6E8F58;
+    --neodb-cerulean: #3E8EC0;
+    --neodb-star: #E8762C;
+    --neodb-border: #E5DDD0;
+  }
+
+  html {
+    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    background-color: var(--neodb-paper);
+    color: var(--neodb-ink);
+  }
+
+  .font-editorial {
+    font-family: "Newsreader", "Source Serif 4", "Songti SC", "Noto Serif SC", Georgia, "Times New Roman", serif;
+  }
+}
