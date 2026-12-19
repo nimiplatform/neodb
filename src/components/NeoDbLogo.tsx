@@ -1,16 +1,31 @@
-export function NeoDbLogo({ compact = false }: { readonly compact?: boolean }) {
+import React from 'react';
+
+interface NeoDbLogoProps {
+  readonly compact?: boolean;
+  readonly size?: number;
+}
+
+export const NeoDbLogo: React.FC<NeoDbLogoProps> = ({ compact = false, size = 36 }) => {
   return (
     <div className="inline-flex items-center gap-2.5 select-none">
-      {/* Authentic NeoDB three-piece puzzle emblem with five-stem asterisk knockout */}
       <svg
         xmlns="http://www.w3.org/2000/svg"
         viewBox="0 0 96 96"
-        className={compact ? 'w-8 h-8 shrink-0' : 'w-9 h-9 shrink-0'}
+        width={size}
+        height={size}
+        className="shrink-0"
         role="img"
         aria-label="NeoDB emblem"
       >
         <defs>
-          <mask id="neodb-emblem-asterisk" maskUnits="userSpaceOnUse" x="0" y="0" width="96" height="96">
+          <mask
+            id="neodb-emblem-asterisk"
+            maskUnits="userSpaceOnUse"
+            x="0"
+            y="0"
+            width="96"
+            height="96"
+          >
             <rect x="0" y="0" width="96" height="96" fill="#fff" />
             <path
               d="M57 30.5V22 M57 30.5L65.085 27.873 M57 30.5L61.996 37.377 M57 30.5L52.004 37.377 M57 30.5L48.915 27.873"
@@ -38,15 +53,18 @@ export function NeoDbLogo({ compact = false }: { readonly compact?: boolean }) {
         </g>
       </svg>
       <div className="leading-tight">
-        <div className="font-editorial text-xl font-bold tracking-tight text-[#083B66]">
+        <div
+          className="nd-editorial text-xl font-bold tracking-tight"
+          style={{ color: 'var(--nd-accent)' }}
+        >
           NeoDB
         </div>
         {!compact && (
-          <div className="text-[11px] italic text-[#74695D] -mt-0.5">
-            mark the things you love
+          <div className="text-[11px] italic -mt-0.5" style={{ color: 'var(--nd-text-subtle)' }}>
+            cultural catalog companion
           </div>
         )}
       </div>
     </div>
   );
-}
+};

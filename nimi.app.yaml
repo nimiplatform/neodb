@@ -1,53 +1,54 @@
 schema_version: 2
-app_id: io.github.nimiplatform.neodb
-profile: standalone
 manifest_role: submitted-input
+profile: standalone
+app_id: io.github.nimiplatform.neodb
+public_slug: neodb
 carriers:
-  - managed-web
-  - web
+  - native
+surface_tone: auto
+access_mode: guest-preview
 locales:
   en:
     display_name: NeoDB
-    summary: Mark the books, movies, TV series, music albums, games, and podcasts you love with 10-point ratings, reading notes, curated book-club collections, Year-in-Culture charts, portable exports, and an on-demand AI Cultural Critic.
+    summary: Real NeoDB Cultural Catalog Companion for Desktop connecting directly to neodb.social or your self-hosted NeoDB instance via the official REST API (Bearer token auth, no bundled server), with live shelves, catalog search, mark write-back, and Culture Critic Copilot.
   zh:
-    display_name: NeoDB 书影音游文化志
-    summary: 本地优先的个人书影音游播客文化书架，支持想看/在看/看过/搁置标记、10 分制半星评分、短评与长评笔记、豆列式策展收藏、年度文化统计图表、多格式导入导出与按需 AI 文化评论家。
-surface_tone: auto
-access_mode: guest-preview
-public_slug: neodb
-routing_mode: spa
+    display_name: NeoDB 文化书架伴侣
+    summary: 原生桌面版 NeoDB 文化目录伴侣，通过官方 REST API（Bearer 个人访问令牌认证，不内置服务器）直连 neodb.social 或您自建的 NeoDB 实例，支持实时书架浏览、目录搜索、标记与评分短评写回及按需文化评论家助手。
 app_access:
   - runtime.consume
   - integration.provide
 ai_slots:
-  - slot_id: culture_critic
+  - slot_id: critic
     capability_contract: text.generate
-    label: AI Cultural Critic
-    description: Analyzes your highest-rated books, movies, TV series, albums, games, and podcasts to recommend tailored deep cuts and craft NeoDB reviews or reading-club discussion questions.
+    label: Culture Critic Copilot
+    description: Grounded taste-profile synthesis, next-pick ranking from your live NeoDB wishlist and ratings, and draft review help (never auto-posted).
     required: true
-remote_access:
-  mode: direct
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (neodb-companion/connection.json)
+      purpose: Stores your configured NeoDB instance origin URL, verified NeoDB account summary, and Bearer Personal Access Token (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (neodb-companion/proxy-allowlist.json)
+      purpose: Machine-local allowlist restricting the main-process NeoDB proxy strictly to your configured HTTP/HTTPS NeoDB instance origin
+      expected_size_band: Under 64 KiB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4485
-  web:
-    command: pnpm run dev:web
-    local_port: 4485
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/neodb-nimi-shell-win32-x64
+      runtime_entry: payload/neodb-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/neodb-nimi-shell-darwin-arm64
+      runtime_entry: payload/neodb-nimi-shell.app/Contents/MacOS/neodb-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -58,16 +59,16 @@ safety_profile:
     subject_notice: not-applicable
     outputs:
       - modality: text
-        exposure: in-app-only
-        publication_control: not-applicable
+        exposure: publishable
+        publication_control: user-confirmed
         in_product_notice: present
-        export_visible_marking: not-applicable
+        export_visible_marking: absent
         machine_readable_marking: absent
   data_practices:
-    publisher_direct_external_network: false
+    publisher_direct_external_network: true
     telemetry: []
-    third_party_account: none
-    user_content_sharing: none
+    third_party_account: required
+    user_content_sharing: public
     commercial_features: []
     sensitive_data_categories: []
   high_impact_decision_uses: []

@@ -1,34 +1,31 @@
-# NeoDB (Nimi Local-First Edition)
+# NeoDB Companion for Nimi Desktop
 
-_Mark the things you love._
+Native Electron desktop companion for [NeoDB](https://github.com/neodb-social/neodb) (`https://neodb.social` or any self-hosted NeoDB instance), adapted for [Nimi](https://github.com/nimiplatform/nimi).
 
-This repository adapts [NeoDB](https://github.com/neodb-social/neodb) into a standalone, local-first Nimi App (`managed-web` + `web`) built with Vite, React, TypeScript, and Tailwind CSS, preserving NeoDB's editorial cultural-catalog and book/film/music/game review club ethos.
+## What It Does
 
-## Upstream Attribution & License
-
-- **Upstream repository**: https://github.com/neodb-social/neodb
-- **Upstream baseline commit**: `67f3d53` (*Hide the translate button for a post already in the reader's language*)
-- **License**: [AGPL-3.0](LICENSE) (preserved verbatim from upstream)
-- **Official artwork**: Preserves upstream NeoDB puzzle emblem (`assets/icon.png`, `public/icon.svg`, `public/icon.png`)
-
-## Key Capabilities
-
-- **Multi-Media Cultural Shelf (`ShelfView`)**: Books, Movies, TV Series, Music Albums, Games, and Podcasts with authentic NeoDB shelf states (`Wishlist 想看/想读`, `Progress 在看/在读`, `Complete 看过/读过`, `Dropped 搁置`), 10-point / 0.5–5.0 half-star ratings, brief comments, long-form reviews & reading notes, and custom tags.
-- **Curated Lists & Book-Club Collections (`CollectionsView`)**: Build themed cultural shelves with per-collection editorial descriptions and item checklists.
-- **Year-in-Culture Analytics (`StatsView`)**: 10-point SVG Rating Distribution Bar Chart, 6-Domain Category Breakdown Donut, Monthly Cultural Activity Timeline, and Portable **JSON / CSV / Markdown** Export & **JSON / CSV** Import.
-- **On-Demand AI Cultural Critic (`culture_critic` slot)**: Taste-grounded 3-pick deep-cut recommendations with 1-click **Add Pick to Wishlist**, plus a **Review & Reading-Club Discussion Prompter**.
-- **Cross-App Integration (`integration.provide`)**: Read-only `io.github.nimiplatform.neodb.catalog.v1` provider exposing `catalog.list_items` and `catalog.get_stats`.
+- Connects directly to your configured NeoDB instance over the official REST API (`/api/*`) using a Bearer Personal Access Token stored securely in `userData/neodb-companion/` via Electron `safeStorage` (never exposed raw to the renderer).
+- Proxies all requests through a strict single-origin main-process proxy (`src-electron/neodb-proxy.ts`) that rejects unconfigured origins and cloud metadata/link-local hosts (`403`), strips `Authorization`/`Cookie` headers on bodyless cross-origin redirects, and fails closed (`403`, 0 bytes forwarded) on cross-origin redirects carrying a request body.
+- Supports live NeoDB shelf tabs (`complete`, `progress`, `wishlist`, `dropped`), category filtering (`book`, `movie`, `tv`, `music`, `game`, `podcast`), live catalog search (`GET /api/catalog/search`), full item details (`GET /api/{category}/{uuid}`), and real mark/review write-back (`GET`/`POST`/`DELETE /api/me/shelf/item/{uuid}`).
+- Adds an on-demand **Culture Critic Copilot** (`Alt+N`, `critic` AI slot) grounded strictly in live shelf items (never auto-posting reviews without explicit user confirmation) and a live cross-app integration provider (`io.github.nimiplatform.neodb.shelf.v1`).
 
 ## Development
 
 ```bash
 pnpm install
-pnpm run sync
-pnpm run dev:web        # http://127.0.0.1:4485
 pnpm run typecheck
 pnpm run test:app
 pnpm run build
-pnpm run build:web
-pnpm exec nimi-app check --json
-pnpm exec nimi-app pack --target desktop-universal --json
+pnpm run build:electron
+pnpm exec nimi-app check
 ```
+
+For local interactive development inside Electron:
+
+```bash
+pnpm run dev
+```
+
+## License
+
+AGPL-3.0-only (preserving upstream NeoDB licensing). See `LICENSE`.

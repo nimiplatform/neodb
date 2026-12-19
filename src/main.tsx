@@ -1,10 +1,10 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { initNimiShellForNativeRenderer } from './nimi/shell-bootstrap';
 import { App } from './App';
-import { attachNeoDbCatalogProvider } from './nimi/catalog-provider';
-import './index.css';
+import './styles.css';
 
-attachNeoDbCatalogProvider();
+initNimiShellForNativeRenderer();
 
 const rootEl = document.getElementById('root');
 if (rootEl) {

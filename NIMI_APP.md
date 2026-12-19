@@ -1,41 +1,54 @@
-# NeoDB — Mark the Things You Love
+# NeoDB — Cultural Catalog Companion
 
-NeoDB is a local-first personal cultural catalog and review journal for **Books, Movies, TV Series, Music Albums, Games, and Podcasts**. Organize your shelf with authentic NeoDB states (**Wishlist**, **In Progress**, **Complete**, **Dropped**), rate works on the 10-point half-star scale (0.5 to 5.0 stars), write brief impressions or long-form reading notes, curate themed book-club collections, inspect Year-in-Culture charts, and consult an optional **AI Cultural Critic** on demand.
+NeoDB is a native desktop **Cultural Catalog Companion** connecting directly to [`https://neodb.social`](https://neodb.social) or your own self-hosted [NeoDB](https://github.com/neodb-social/neodb) instance over the official NeoDB REST API (`/api/*`) with Bearer Personal Access Token authentication.
+
+Browse your real NeoDB shelves (**Complete**, **In Progress**, **Wishlist**, **Dropped**) across **Books**, **Movies**, **TV Series**, **Music**, **Games**, and **Podcasts**, search the live catalog, inspect full item details, save ratings, comments, tags, and visibility directly back to your NeoDB account, invoke the on-demand **Culture Critic Copilot** (`Alt+N`), and expose live read-only shelf operations to other Nimi apps.
+
+This app is a **real companion client** — it does **not** bundle a Django, PostgreSQL, Redis, or Typesense server, and it includes no fake local catalog or seeded demo shelf.
 
 ## First Steps
 
-1. **Browse your personal cultural shelf immediately** — NeoDB opens with 14 curated starter works spanning literature, cinema, television, albums, indie games, and podcasts. No sign-in or server setup is required to mark, rate, tag, review, or organize your collection.
-2. **Filter by cultural domain, shelf state, or tags** — Switch across **Books**, **Movies**, **TV Series**, **Music Albums**, **Games**, and **Podcasts**, filter by **Wishlist 想看/想读**, **Progress 在看/在读**, **Complete 看过/读过**, or **Dropped 搁置**, or click any custom tag pill to focus your view.
-3. **Log a mark, star rating, and reading notes** — Click **Mark New Work** or select any cover card to update its shelf state, pick a 0.5–5.0 star rating (1–10 NeoDB scale), add tags, jot down a brief comment, or write a long-form review and reading notes.
-4. **Curate Book-Club Collections & inspect Year-in-Culture Analytics** — Open **Collections** to assemble themed reading lists and film series with curator notes, or switch to **Year in Culture** to view your 10-point Rating Distribution, Category Breakdown Donut, and Monthly Cultural Activity Timeline.
-5. **Export and import your archive** — Export your entire catalog at any time as lossless **JSON**, spreadsheet-friendly **CSV**, or a formatted **Markdown** cultural journal, and import JSON or CSV files back into your local shelf.
+1. **Create a NeoDB Personal Access Token** — Sign in to `https://neodb.social` (or your self-hosted NeoDB instance), open `/developer/` (Developer Console) or **Settings → Authorized Apps**, and generate a Bearer access token with **`read`** and **`write`** scopes.
+2. **Connect your NeoDB instance** — Launch NeoDB in Nimi, enter your instance URL (such as `https://neodb.social` or your self-hosted NeoDB URL) and Personal Access Token, click **Test Connection** to verify `GET /api/me`, then click **Connect**.
+3. **Browse your live shelves and search the catalog** — Switch across **Complete**, **In Progress**, **Wishlist**, and **Dropped** tabs, filter by category (**All**, **Book**, **Movie**, **TV**, **Music**, **Game**, **Podcast**), or switch to **Catalog Search** to search your instance's live catalog (`GET /api/catalog/search`).
+4. **Inspect items and save real marks & reviews** — Click any shelf entry or search result to load live item details (`GET /api/{category}/{uuid}`) and your current shelf mark (`GET /api/me/shelf/item/{uuid}`). Update shelf state, 0–10 rating, review/comment text, tags, and visibility (`Public`, `Followers Only`, or `Private`), then click **Save Mark** (`POST /api/me/shelf/item/{uuid}`).
+5. **Switch instances or disconnect anytime** — Use **Switch Instance** or **Disconnect** in the header to clear your saved token and proxy allowlist from this PC.
 
-## Optional AI Cultural Critic (Nimi Runtime)
+## Culture Critic Copilot (Nimi Runtime)
 
-Open **AI Cultural Critic** from the header whenever you want on-demand curation powered by your connected Nimi PC (`culture_critic` text generation slot):
+Press **`Alt+N`** or click **Culture Critic** in the header whenever you want on-demand curation powered by your connected Nimi Runtime (`critic` text generation slot):
 
-- **Taste-Grounded Recommendations & Quick Log** — Analyzes your highest-rated Books, Movies, TV Series, Albums, Games, and Podcasts to recommend 3 tailored deep-cut works with spoiler-free pitches and a **1-click Add Pick to Wishlist** button.
-- **Review & Reading-Club Discussion Prompter** — Turns rough bullet impressions for any catalog work into either a polished NeoDB review or thoughtful book-club / film-club discussion questions that you can save directly to the entry's review notes.
+- **Taste Profile** — Synthesizes themes, favorite genres/creators, and rating tendencies grounded strictly in your loaded NeoDB shelf items and scores.
+- **Next Picks** — Ranks what to read, watch, listen to, or play next from your real **Wishlist** and **In Progress** items based on your highest-rated **Complete** works.
+- **Draft Review** — Helps turn rough impressions for any real item on your shelf or item detail modal into a concise NeoDB comment draft. Drafts are **never auto-posted** — you can copy the text into the Mark Editor, edit freely, choose your visibility, and explicitly click **Save Mark** yourself.
 
-If Nimi is not connected or the `culture_critic` slot is not yet configured, invoking an AI action opens Nimi Center to guide setup while keeping your local catalog, reviews, and collections untouched.
+Connecting to your NeoDB instance, browsing shelves, searching the catalog, and saving marks all work directly without Nimi sign-in. Connecting Nimi Runtime is only prompted on demand when you run Culture Critic Copilot or enable cross-app shelf integration.
 
-## Cross-App Catalog Integration
+## Cross-App Shelf Integration
 
-When connected to Nimi Runtime, NeoDB passively exposes a read-only local integration (`io.github.nimiplatform.neodb.catalog.v1`) with operations `catalog.list_items` and `catalog.get_stats` so other approved Nimi Apps can read your filtered cultural shelf or summary statistics.
+When connected to Nimi Runtime, NeoDB registers the read-only integration `io.github.nimiplatform.neodb.shelf.v1` backed live by your connected NeoDB instance:
 
-## Data & Privacy
+- `shelf.list_items`: lists real marks from `GET /api/me/shelf/{type}` filtered by shelf state (`wishlist`, `progress`, `complete`, `dropped`), optional category (`book`, `movie`, `tv`, `music`, `game`, `podcast`), page, and limit.
+- `shelf.search_catalog`: searches your connected NeoDB instance live via `GET /api/catalog/search` by query string and optional category.
 
-- All catalog entries, shelf states, star ratings, tags, long-form reviews, and curated collections are stored locally in your browser's `localStorage` on this device.
-- Export portable **JSON**, **CSV**, or **Markdown** archives from **Year in Culture** or the shelf toolbar at any time.
-- Only the top-rated catalog summary or the specific work and rough bullet notes you explicitly submit inside **AI Cultural Critic** are sent to your configured Nimi Runtime model.
+Both operations fail closed when no NeoDB instance is connected or when invalid inputs are supplied, and they never expose your Bearer access token.
+
+## Data Handling & Security
+
+- **Scoped Main-Process Proxy** — All NeoDB API requests flow through a main-process proxy restricted strictly to your configured NeoDB instance origin (`403` for unconfigured hosts, cloud metadata endpoints, link-local addresses, or foreign origins). The main process injects `Authorization: Bearer <token>` strictly for your configured origin, strips `Authorization` and `Cookie` headers on bodyless cross-origin redirects, and fails closed (`403`, 0 bytes forwarded) on cross-origin redirects carrying a request body.
+- **Local Credential Storage on This PC** — Your instance URL, verified user summary, proxy allowlist, and Bearer token are stored only inside the Nimi Host profile under `userData/neodb-companion/` (`connection.json` and `proxy-allowlist.json`), encrypted with OS `safeStorage` when available or owner-only (`0600`) file permissions. The raw token is never returned to the renderer UI.
+- **Public & Fediverse Sharing Controls** — Marks and comments saved via `POST /api/me/shelf/item/{uuid}` obey the visibility you explicitly select (`Public`, `Followers Only`, or `Private`) on your connected NeoDB instance.
+- **Zero Publisher Telemetry** — This companion communicates only with your configured NeoDB instance and collects no analytics, ads, or crash telemetry.
 
 ## Limitations
 
-- This standalone local-first edition runs completely in the browser without requiring Python, Django, PostgreSQL, Redis, Docker, or Fediverse/ActivityPub federation servers; works are added manually, imported from JSON/CSV, or logged in one click from AI Cultural Critic picks.
-- Cover artwork is rendered locally as crisp editorial SVG posters tailored to each cultural domain with zero external image hotlinks.
+- Requires an existing account and Personal Access Token on `https://neodb.social` or a reachable self-hosted NeoDB instance; this app does not run a local NeoDB backend.
+- Creating a Personal Access Token, managing OAuth applications, importing bulk archives, and account administration are performed in your NeoDB instance's web interface.
+- Cover images are loaded only through the scoped proxy when served from your configured NeoDB origin; items without a same-origin cover display a clean typographic monogram card.
+- **Culture Critic Copilot** requires a text-generation model configured for the `critic` slot in Nimi Runtime.
 
 ## Help & Upstream Project
 
-- NeoDB Nimi adaptation & issue tracker: https://github.com/nimiplatform/neodb/issues
-- Upstream NeoDB project (AGPL-3.0): https://github.com/neodb-social/neodb
-- NeoDB official website & community: https://neodb.net
+- NeoDB Nimi companion issues & support: https://github.com/nimiplatform/neodb/issues
+- Upstream NeoDB project (AGPL-3.0 License): https://github.com/neodb-social/neodb
+- Official NeoDB flagship instance & API docs: https://neodb.social/developer/
