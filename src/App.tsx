@@ -28,7 +28,7 @@ import {
   type NeoDbShelfMark,
   type NeoDbShelfType,
 } from '@/api/neodb-client';
-import type { NeoDbHostConnectionInfo } from '@/nimi-elements';
+import type { NeoDbHostConnectionInfo, NeoDbReconnectHint } from '@/nimi-elements';
 import type { CriticMode, SuggestedCatalogSearch } from '@/nimi/critic-copilot';
 import { attachPassiveNimiLifecycle } from '@/nimi/runtime';
 import { ConnectInstanceView } from './components/ConnectInstanceView';
@@ -43,6 +43,7 @@ type ActiveView = 'shelf' | 'search';
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
   const [connection, setConnection] = useState<NeoDbHostConnectionInfo | null>(null);
+  const [reconnectHint, setReconnectHint] = useState<NeoDbReconnectHint | null>(null);
   const [switchingInstance, setSwitchingInstance] = useState(false);
 
   const [activeView, setActiveView] = useState<ActiveView>('shelf');
@@ -82,6 +83,7 @@ export const App: React.FC = () => {
 
   // Culture Critic Copilot drawer state (Alt+N)
   const [criticOpen, setCriticOpen] = useState(false);
+  const [criticSessionEpoch, setCriticSessionEpoch] = useState(0);
   const [criticInitialMode, setCriticInitialMode] = useState<CriticMode>('taste');
   const [criticFocus, setCriticFocus] = useState<{
     readonly item: NeoDbCatalogItem;
@@ -89,8 +91,15 @@ export const App: React.FC = () => {
   } | null>(null);
 
   // Passively listen to sibling <nimi-shell> lifecycle events (never prompts on startup).
+  // Account sign-out / revocation aborts in-flight AI turns and clears/closes the AI drawer
+  // while preserving the user's NeoDB connection, shelf, and unsaved review drafts.
   useEffect(() => {
-    return attachPassiveNimiLifecycle();
+    return attachPassiveNimiLifecycle({
+      onAccountSessionCleared: () => {
+        setCriticOpen(false);
+        setCriticSessionEpoch((n) => n + 1);
+      },
+    });
   }, []);
 
   // Load saved NeoDB instance connection from Electron main process (no raw token returned).
@@ -102,9 +111,18 @@ export const App: React.FC = () => {
         if (!hostBridge) {
           return;
         }
-        const saved = await hostBridge.getConnection();
-        if (active && saved) {
+        const [saved, hint] = await Promise.all([
+          hostBridge.getConnection(),
+          hostBridge.getReconnectHint().catch(() => null),
+        ]);
+        if (!active) {
+          return;
+        }
+        if (saved) {
           setConnection(saved);
+          setReconnectHint(null);
+        } else {
+          setReconnectHint(hint);
         }
       } catch {
         // Unconfigured or fresh profile.
@@ -138,6 +156,7 @@ export const App: React.FC = () => {
     return new NeoDbApiClient({
       proxyBaseUrl: connection.proxyBaseUrl,
       serverOrigin: connection.serverOrigin,
+      connectionId: connection.connectionId,
     });
   }, [connection]);
 
@@ -228,21 +247,39 @@ export const App: React.FC = () => {
     return () => controller.abort();
   }, [apiClient, switchingInstance, activeView, submittedQuery, searchCategory, searchPage]);
 
-  const handleConnected = useCallback((nextConnection: NeoDbHostConnectionInfo) => {
-    setConnection(nextConnection);
-    setSwitchingInstance(false);
+  const resetRendererWorkspaceState = useCallback(() => {
     setActiveView('shelf');
     setShelfType('complete');
     setShelfCategory(null);
     setShelfPage(1);
     setShelfMarks([]);
+    setShelfPages(0);
+    setShelfCount(0);
+    setShelfError(null);
     setLoadedMarksByUuid(new Map());
     setSearchInput('');
     setSubmittedQuery('');
+    setSearchCategory(null);
+    setSearchPage(1);
     setSearchResults([]);
+    setSearchPages(0);
+    setSearchCount(0);
+    setSearchError(null);
     setSelectedItem(null);
+    setDraftedCommentForModal(null);
+    setCriticOpen(false);
     setCriticFocus(null);
   }, []);
+
+  const handleConnected = useCallback(
+    (nextConnection: NeoDbHostConnectionInfo) => {
+      setConnection(nextConnection);
+      setReconnectHint(null);
+      setSwitchingInstance(false);
+      resetRendererWorkspaceState();
+    },
+    [resetRendererWorkspaceState],
+  );
 
   const handleDisconnect = useCallback(async () => {
     try {
@@ -251,14 +288,10 @@ export const App: React.FC = () => {
       // Best-effort disconnect.
     }
     setConnection(null);
+    setReconnectHint(null);
     setSwitchingInstance(false);
-    setShelfMarks([]);
-    setLoadedMarksByUuid(new Map());
-    setSearchResults([]);
-    setSelectedItem(null);
-    setCriticOpen(false);
-    setCriticFocus(null);
-  }, []);
+    resetRendererWorkspaceState();
+  }, [resetRendererWorkspaceState]);
 
   const handleSearchSubmit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -294,7 +327,8 @@ export const App: React.FC = () => {
   if (!connection || switchingInstance || !apiClient) {
     return (
       <ConnectInstanceView
-        initialServerUrl={connection?.serverUrl ?? ''}
+        initialServerUrl={connection?.serverUrl ?? reconnectHint?.serverUrl ?? ''}
+        reconnectHint={switchingInstance ? null : reconnectHint}
         onConnected={handleConnected}
         onCancelSwitch={connection ? () => setSwitchingInstance(false) : undefined}
       />
@@ -922,6 +956,7 @@ export const App: React.FC = () => {
 
       {selectedItem && (
         <ItemDetailModal
+          key={`${connection.connectionId}:${selectedItem.item.uuid}`}
           apiClient={apiClient}
           item={selectedItem.item}
           initialMark={selectedItem.mark}
@@ -932,7 +967,18 @@ export const App: React.FC = () => {
             setCriticInitialMode('review');
             setCriticOpen(true);
           }}
-          onSaved={() => {
+          onSaved={(update) => {
+            if (update) {
+              setLoadedMarksByUuid((prev) => {
+                const next = new Map(prev);
+                if (update.mark) {
+                  next.set(update.uuid, update.mark);
+                } else {
+                  next.delete(update.uuid);
+                }
+                return next;
+              });
+            }
             setShelfRefreshNonce((n) => n + 1);
           }}
           onClose={() => {
@@ -943,6 +989,7 @@ export const App: React.FC = () => {
       )}
 
       <CultureCriticDrawer
+        key={`${connection.connectionId}:${criticSessionEpoch}`}
         open={criticOpen}
         initialMode={criticInitialMode}
         onClose={() => setCriticOpen(false)}

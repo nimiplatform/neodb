@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('neodbNimiHost', {
     ipcRenderer.invoke('neodb:connect', payload),
   disconnect: () => ipcRenderer.invoke('neodb:disconnect'),
   getConnection: () => ipcRenderer.invoke('neodb:get-connection'),
+  getReconnectHint: () => ipcRenderer.invoke('neodb:get-reconnect-hint'),
   testConnection: (payload: { serverUrl: string; accessToken: string }) =>
     ipcRenderer.invoke('neodb:test-connection', payload),
 });

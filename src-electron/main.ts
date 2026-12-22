@@ -15,15 +15,21 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  connectNeoDbInstance,
+  disconnectNeoDbInstance,
   encodeNeoDbProxyBaseUrl,
   handleNeoDbProxyRequest,
   isNeoDbProxyPathname,
   NeoDbConnectionStore,
   NeoDbServerOriginAllowlist,
-  toPublicConnectionProfile,
   verifyNeoDbConnection,
+  type NeoDbConnectionMutationTracker,
   type NeoDbSecretCipher,
 } from './neodb-proxy.js';
+import {
+  createNeoDbSessionLifecycleHandlers,
+  type NeoDbSessionLifecycleController,
+} from './neodb-session-lifecycle.js';
 import { NeoDbShelfCompanion } from './neodb-shelf-companion.js';
 
 declare const __NIMI_ELECTRON_PRODUCTION__: boolean;
@@ -79,7 +85,16 @@ let resettingRenderer = false;
 let quitting = false;
 let allowlist: NeoDbServerOriginAllowlist | undefined;
 let connectionStore: NeoDbConnectionStore | undefined;
-let companion: NeoDbShelfCompanion | undefined;
+let sessionLifecycle: NeoDbSessionLifecycleController | undefined;
+let connectionMutationEpoch = 0;
+
+const connectionEpochTracker: NeoDbConnectionMutationTracker = {
+  nextEpoch: () => {
+    connectionMutationEpoch += 1;
+    return connectionMutationEpoch;
+  },
+  getEpoch: () => connectionMutationEpoch,
+};
 
 app.setName('NeoDB');
 if (process.platform === 'win32') {
@@ -134,7 +149,23 @@ void app.whenReady().then(async () => {
     allowlist,
     electronSafeStorageCipher,
   );
-  await connectionStore.load();
+  const loadedConnection = await connectionStore.load();
+  await allowlist.syncOrigins(loadedConnection ? [loadedConnection.serverOrigin] : []);
+
+  sessionLifecycle = createNeoDbSessionLifecycleHandlers({
+    createCompanion: (services) => {
+      if (!connectionStore || !allowlist) {
+        return null;
+      }
+      return new NeoDbShelfCompanion(services.integration, connectionStore, allowlist);
+    },
+    resetRenderer: resetAccountScopedRenderer,
+    onCompanionError: (error) => {
+      process.stderr.write(
+        `[neodb-shelf-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+      );
+    },
+  });
 
   registerNimiElectronAppBridge({
     allowedRendererUrls,
@@ -147,26 +178,10 @@ void app.whenReady().then(async () => {
     chromeHost,
     ipcMain,
     onSessionReady: (services) => {
-      companion?.stop();
-      if (!connectionStore || !allowlist) {
-        return;
-      }
-      const nextCompanion = new NeoDbShelfCompanion(
-        services.integration,
-        connectionStore,
-        allowlist,
-      );
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[neodb-shelf-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
-      });
+      sessionLifecycle?.onSessionReady(services);
     },
     onSessionInvalidated: () => {
-      companion?.stop();
-      companion = undefined;
-      resetAccountScopedRenderer();
+      sessionLifecycle?.onSessionInvalidated();
     },
   });
 
@@ -185,6 +200,11 @@ void app.whenReady().then(async () => {
       ...pub,
       proxyBaseUrl: encodeNeoDbProxyBaseUrl(pub.serverUrl, renderer.origin),
     };
+  });
+
+  ipcMain.handle('neodb:get-reconnect-hint', async (event) => {
+    assertAllowedIpcSender(event);
+    return connectionStore?.getReconnectHint() ?? null;
   });
 
   ipcMain.handle(
@@ -206,27 +226,26 @@ void app.whenReady().then(async () => {
       }
       const serverUrl = typeof payload?.serverUrl === 'string' ? payload.serverUrl : '';
       const accessToken = typeof payload?.accessToken === 'string' ? payload.accessToken : '';
-      const verified = await verifyNeoDbConnection({ serverUrl, accessToken });
-      const saved = await connectionStore.save({
-        serverUrl: verified.serverUrl,
+      return connectNeoDbInstance({
+        serverUrl,
         accessToken,
-        username: verified.username,
-        displayName: verified.displayName,
-        avatar: verified.avatar,
-        profileUrl: verified.profileUrl,
+        connectionStore,
+        rendererOrigin: renderer.origin,
+        epochTracker: connectionEpochTracker,
       });
-      const pub = toPublicConnectionProfile(saved);
-      return {
-        ...pub,
-        proxyBaseUrl: encodeNeoDbProxyBaseUrl(pub.serverUrl, renderer.origin),
-      };
     },
   );
 
   ipcMain.handle('neodb:disconnect', async (event) => {
     assertAllowedIpcSender(event);
-    await connectionStore?.clear();
-    return { ok: true };
+    if (!connectionStore) {
+      connectionEpochTracker.nextEpoch();
+      return { ok: true };
+    }
+    return disconnectNeoDbInstance({
+      connectionStore,
+      epochTracker: connectionEpochTracker,
+    });
   });
 
   protocol.handle(renderer.protocol.slice(0, -1), async (request) => {
@@ -244,9 +263,15 @@ void app.whenReady().then(async () => {
       }
       return handleNeoDbProxyRequest(request, {
         allowlist,
-        getAccessTokenForOrigin: (origin) =>
-          connectionStore?.getAccessTokenForOrigin(origin) ?? null,
+        getActiveAuthHeaders: (origin, connectionId) =>
+          connectionStore?.getAuthHeadersForOrigin(origin, connectionId) ?? null,
+        getActiveConnectionId: () => connectionStore?.getActiveConnectionId() ?? null,
+        getActiveServerBasePath: (origin) =>
+          connectionStore?.getBasePathnameForOrigin(origin) ?? null,
+        getActiveServerOrigin: () => connectionStore?.getActiveServerOrigin() ?? null,
         rendererOrigin: renderer.origin,
+        requireActiveAuth: true,
+        requireConnectionId: true,
       });
     }
 
@@ -275,6 +300,9 @@ void app.whenReady().then(async () => {
     try {
       requestedPath = decodeURIComponent(url.pathname);
     } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (requestedPath.includes('\0')) {
       return new Response(null, { status: 400 });
     }
     const resolvedFile = path.resolve(baseDir, `.${requestedPath}`);
@@ -310,8 +338,8 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
-  companion?.stop();
-  companion = undefined;
+  sessionLifecycle?.stop();
+  sessionLifecycle = undefined;
 });
 
 async function createMainWindow(): Promise<void> {

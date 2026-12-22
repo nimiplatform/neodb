@@ -3,6 +3,17 @@ import type {
   NimiShellIntrinsicProps,
 } from '@nimiplatform/app-shell';
 
+export type NeoDbReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+export interface NeoDbReconnectHint {
+  readonly serverUrl: string;
+  readonly username: string;
+  readonly reason: NeoDbReconnectReason;
+}
+
 export interface NeoDbHostConnectionInfo {
   readonly serverUrl: string;
   readonly serverOrigin: string;
@@ -11,6 +22,8 @@ export interface NeoDbHostConnectionInfo {
   readonly avatar: string | null;
   readonly profileUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
   readonly proxyBaseUrl: string;
 }
 
@@ -25,6 +38,7 @@ export interface NeoDbHostVerifiedInfo {
 
 export interface NeoDbNimiHostBridge {
   readonly getConnection: () => Promise<NeoDbHostConnectionInfo | null>;
+  readonly getReconnectHint: () => Promise<NeoDbReconnectHint | null>;
   readonly testConnection: (payload: {
     readonly serverUrl: string;
     readonly accessToken: string;

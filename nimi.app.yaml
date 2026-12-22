@@ -2,7 +2,6 @@ schema_version: 2
 manifest_role: submitted-input
 profile: standalone
 app_id: io.github.nimiplatform.neodb
-public_slug: neodb
 carriers:
   - native
 surface_tone: auto
@@ -27,10 +26,10 @@ storage_policy:
   kind: app-owned-os-storage
   os_storage_disclosure:
     - path_pattern: Electron userData within the Nimi host profile (neodb-companion/connection.json)
-      purpose: Stores your configured NeoDB instance origin URL, verified NeoDB account summary, and Bearer Personal Access Token (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      purpose: Stores your configured NeoDB instance URL, verified NeoDB account summary, and Electron safeStorage-encrypted Bearer Personal Access Token (persisted via serialized atomic 0600 writes and never written in plaintext; if OS encryption is unavailable, the token stays in session-only memory and only non-sensitive server metadata is written) used solely by the scoped main-process proxy
       expected_size_band: Under 64 KiB
     - path_pattern: Electron userData within the Nimi host profile (neodb-companion/proxy-allowlist.json)
-      purpose: Machine-local allowlist restricting the main-process NeoDB proxy strictly to your configured HTTP/HTTPS NeoDB instance origin
+      purpose: Machine-local allowlist restricting the main-process NeoDB proxy strictly to your configured HTTP/HTTPS NeoDB instance origin (cleared on disconnect, server switch, or session-only restart)
       expected_size_band: Under 64 KiB
 local_development:
   electron:

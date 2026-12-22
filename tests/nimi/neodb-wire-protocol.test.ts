@@ -99,7 +99,7 @@ describe('NeoDB official REST wire protocol via scoped main-process proxy', () =
 
     const allowlist = new NeoDbServerOriginAllowlist(null, [server.origin]);
     const store = new NeoDbConnectionStore(null, allowlist);
-    await store.save({
+    const savedProfile = await store.save({
       serverUrl: server.origin,
       accessToken: server.accessToken,
       username: server.username,
@@ -107,7 +107,7 @@ describe('NeoDB official REST wire protocol via scoped main-process proxy', () =
 
     const proxyBaseUrl = encodeNeoDbProxyBaseUrl(server.origin, INTERNAL_NEODB_COMPANION_ORIGIN);
 
-    // Wire NeoDbApiClient directly through handleNeoDbProxyRequest (renderer sends zero Bearer tokens!)
+    // Wire NeoDbApiClient directly through handleNeoDbProxyRequest (matching main.ts production options!)
     const proxiedFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const req = new Request(url, {
@@ -121,14 +121,21 @@ describe('NeoDB official REST wire protocol via scoped main-process proxy', () =
       });
       return handleNeoDbProxyRequest(req, {
         allowlist,
-        getAccessTokenForOrigin: (origin) => store.getAccessTokenForOrigin(origin),
+        getActiveAuthHeaders: (origin, connectionId) =>
+          store.getAuthHeadersForOrigin(origin, connectionId),
+        getActiveConnectionId: () => store.getActiveConnectionId(),
+        getActiveServerBasePath: (origin) => store.getBasePathnameForOrigin(origin),
+        getActiveServerOrigin: () => store.getActiveServerOrigin(),
         rendererOrigin: INTERNAL_NEODB_COMPANION_ORIGIN,
+        requireActiveAuth: true,
+        requireConnectionId: true,
       });
     };
 
     const client = new NeoDbApiClient({
       proxyBaseUrl,
       serverOrigin: server.origin,
+      connectionId: savedProfile.connectionId,
       fetchImpl: proxiedFetch,
     });
 
@@ -219,7 +226,41 @@ describe('NeoDB official REST wire protocol via scoped main-process proxy', () =
     expect(completePodcasts.count).toBe(1);
     expect(completePodcasts.data[0].item.uuid).toBe('podcast-99pi-05');
 
-    // 9. DELETE /api/me/shelf/item/{uuid} removes the mark cleanly
+    // 9. Add/update book, movie, and music collections and read each back from the NeoDB service
+    await client.saveItemMark('book-left-hand-01', {
+      shelf_type: 'wishlist',
+      visibility: 0,
+      rating_grade: 9,
+      comment_text: 'Re-reading Gethen chapters.',
+      tags: ['sci-fi', 'reread'],
+      post_to_fediverse: false,
+    });
+    const bookReadback = await client.listShelf({ shelfType: 'wishlist', category: 'book' });
+    expect(bookReadback.data.map((m) => m.item.uuid)).toContain('book-left-hand-01');
+
+    await client.saveItemMark('movie-yi-yi-02', {
+      shelf_type: 'progress',
+      visibility: 1,
+      rating_grade: 10,
+      comment_text: 'Director cut screening.',
+      tags: ['taiwan-cinema'],
+      post_to_fediverse: false,
+    });
+    const movieReadback = await client.listShelf({ shelfType: 'progress', category: 'movie' });
+    expect(movieReadback.data.map((m) => m.item.uuid)).toContain('movie-yi-yi-02');
+
+    await client.saveItemMark('album-in-rainbows-03', {
+      shelf_type: 'complete',
+      visibility: 0,
+      rating_grade: 10,
+      comment_text: 'Timeless vinyl press.',
+      tags: ['art-rock', 'vinyl'],
+      post_to_fediverse: false,
+    });
+    const musicReadback = await client.listShelf({ shelfType: 'complete', category: 'music' });
+    expect(musicReadback.data.map((m) => m.item.uuid)).toContain('album-in-rainbows-03');
+
+    // 10. DELETE /api/me/shelf/item/{uuid} removes the mark cleanly
     await client.deleteItemMark('podcast-99pi-05');
     expect(await client.getItemMark('podcast-99pi-05')).toBeNull();
 

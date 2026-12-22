@@ -136,9 +136,13 @@ export class NeoDbApiError extends Error {
   }
 }
 
+export const NEODB_CONNECTION_ID_HEADER = 'x-neodb-connection-id';
+export const NEODB_CONNECTION_ID_QUERY_PARAM = '_neodb_cid';
+
 export interface NeoDbApiClientOptions {
   readonly proxyBaseUrl: string;
   readonly serverOrigin: string;
+  readonly connectionId?: string;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -243,13 +247,27 @@ export function getVisibilityLabel(visibility: number): string {
 
 export class NeoDbApiClient {
   private readonly proxyBaseUrl: string;
+  private readonly proxyOriginPrefix: string;
+  private readonly serverBaseSubpath: string;
   private readonly serverOrigin: string;
+  private readonly connectionId: string | null;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: NeoDbApiClientOptions) {
     this.proxyBaseUrl = options.proxyBaseUrl.replace(/\/+$/u, '');
     this.serverOrigin = new URL(options.serverOrigin).origin;
+    this.connectionId = options.connectionId?.trim() || null;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+    const parsedProxyBase = new URL(this.proxyBaseUrl);
+    const segments = parsedProxyBase.pathname.split('/').filter(Boolean);
+    if (segments[0] === '_neodb_proxy' && segments.length >= 3) {
+      this.proxyOriginPrefix = `${parsedProxyBase.origin}/${segments.slice(0, 3).join('/')}`;
+      this.serverBaseSubpath = segments.length > 3 ? `/${segments.slice(3).join('/')}` : '';
+    } else {
+      this.proxyOriginPrefix = this.proxyBaseUrl;
+      this.serverBaseSubpath = '';
+    }
   }
 
   /**
@@ -261,13 +279,39 @@ export class NeoDbApiClient {
       return null;
     }
     const trimmed = rawAssetUrl.trim();
+    const attachConnectionId = (proxiedUrl: string): string => {
+      if (!this.connectionId) {
+        return proxiedUrl;
+      }
+      const parsed = new URL(proxiedUrl);
+      parsed.searchParams.set(NEODB_CONNECTION_ID_QUERY_PARAM, this.connectionId);
+      return parsed.href;
+    };
     try {
       if (trimmed.startsWith('/')) {
-        return `${this.proxyBaseUrl}${trimmed}`;
+        if (trimmed.startsWith('//')) {
+          return null;
+        }
+        if (
+          this.serverBaseSubpath &&
+          (trimmed === this.serverBaseSubpath || trimmed.startsWith(`${this.serverBaseSubpath}/`))
+        ) {
+          return attachConnectionId(`${this.proxyOriginPrefix}${trimmed}`);
+        }
+        return attachConnectionId(`${this.proxyBaseUrl}${trimmed}`);
       }
       const parsed = new URL(trimmed);
       if (parsed.origin === this.serverOrigin) {
-        return `${this.proxyBaseUrl}${parsed.pathname}${parsed.search}`;
+        if (this.serverBaseSubpath) {
+          if (
+            parsed.pathname !== this.serverBaseSubpath &&
+            !parsed.pathname.startsWith(`${this.serverBaseSubpath}/`)
+          ) {
+            return null;
+          }
+          return attachConnectionId(`${this.proxyOriginPrefix}${parsed.pathname}${parsed.search}`);
+        }
+        return attachConnectionId(`${this.proxyBaseUrl}${parsed.pathname}${parsed.search}`);
       }
       return null;
     } catch {
@@ -287,6 +331,7 @@ export class NeoDbApiClient {
     const method = init.method ?? 'GET';
     const headers: Record<string, string> = {
       accept: 'application/json',
+      ...(this.connectionId ? { [NEODB_CONNECTION_ID_HEADER]: this.connectionId } : {}),
     };
     let serializedBody: string | undefined;
     if (init.body !== undefined) {

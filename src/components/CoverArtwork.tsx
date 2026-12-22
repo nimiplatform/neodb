@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Clapperboard,
@@ -48,6 +48,9 @@ export const CoverArtwork: React.FC<CoverArtworkProps> = ({
   size = 'card',
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [src]);
   const palette = getCategoryPalette(category);
   const Icon = palette.icon;
   const dims = size === 'detail' ? 'w-32 h-44 sm:w-36 sm:h-52' : 'w-20 h-28';

@@ -33,7 +33,7 @@ interface ItemDetailModalProps {
   readonly draftedComment?: string | null;
   readonly onConsumeDraftedComment?: () => void;
   readonly onOpenCriticForItem: (item: NeoDbCatalogItem, mark: NeoDbShelfMark | null) => void;
-  readonly onSaved: () => void;
+  readonly onSaved: (update?: { readonly uuid: string; readonly mark: NeoDbShelfMark | null }) => void;
   readonly onClose: () => void;
 }
 
@@ -162,7 +162,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
         setExistingMark(refreshed);
       }
       setSaveMessage('Saved directly to your NeoDB shelf.');
-      onSaved();
+      onSaved({ uuid: item.uuid, mark: refreshed });
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : 'Failed to save NeoDB shelf mark.');
     } finally {
@@ -180,7 +180,7 @@ export const ItemDetailModal: React.FC<ItemDetailModalProps> = ({
       setExistingMark(null);
       setConfirmDelete(false);
       setSaveMessage('Removed mark from your NeoDB shelf.');
-      onSaved();
+      onSaved({ uuid: item.uuid, mark: null });
     } catch (cause) {
       setSaveError(cause instanceof Error ? cause.message : 'Failed to remove mark.');
     } finally {

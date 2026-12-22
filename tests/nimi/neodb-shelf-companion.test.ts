@@ -6,6 +6,7 @@ import {
 } from '../../src-electron/neodb-proxy';
 import {
   NEODB_SHELF_INTEGRATION_ID,
+  NEODB_SHELF_OPERATIONS,
   NeoDbShelfCompanion,
   SHELF_LIST_ITEMS_OP,
   SHELF_SEARCH_CATALOG_OP,
@@ -32,7 +33,9 @@ function createMockIntegrationClient(
         integrationId: input.integrationId,
         operationNames: input.operations.map((op) => op.name),
       });
-      return { targetRef: 'target-neodb-1' };
+      return { targetRef: 'target-neodb-1' } as Awaited<
+        ReturnType<NeoDbShelfIntegrationClient['registerProvider']>
+      >;
     },
     async pollProvider() {
       if (!delivered) {
@@ -48,9 +51,11 @@ function createMockIntegrationClient(
         resultJson: input.resultJson ?? '',
         errorCode: input.errorCode ?? '',
       });
+      return {} as Awaited<ReturnType<NeoDbShelfIntegrationClient['completeProvider']>>;
     },
     async unregisterProvider(input) {
       unregistered.push(input.targetRef);
+      return {} as Awaited<ReturnType<NeoDbShelfIntegrationClient['unregisterProvider']>>;
     },
   };
 
@@ -189,15 +194,19 @@ describe('NeoDB cross-app integration provider (io.github.nimiplatform.neodb.she
         callId: 'call-list-1',
         targetRef: 'target-neodb-1',
         consumerRef: 'consumer-app-1',
+        consumerDisplayName: 'Test Consumer App',
         operation: SHELF_LIST_ITEMS_OP,
         inputJson: JSON.stringify({ shelf_type: 'wishlist' }),
+        inputAssets: [],
       },
       {
         callId: 'call-bad-2',
         targetRef: 'target-neodb-1',
         consumerRef: 'consumer-app-1',
+        consumerDisplayName: 'Test Consumer App',
         operation: SHELF_SEARCH_CATALOG_OP,
         inputJson: JSON.stringify({ forbidden: true }),
+        inputAssets: [],
       },
     ]);
 
@@ -224,5 +233,74 @@ describe('NeoDB cross-app integration provider (io.github.nimiplatform.neodb.she
     expect(badCompletion?.resultJson).toBe('');
 
     expect(mock.unregistered).toEqual(['target-neodb-1']);
+  });
+
+  it('exposes strictly read-only operations and rejects mutating/unknown cross-app calls with zero HTTP mutations', async () => {
+    // Every declared operation must strictly have effect: 'read'
+    expect(NEODB_SHELF_OPERATIONS.length).toBeGreaterThan(0);
+    for (const op of NEODB_SHELF_OPERATIONS) {
+      expect(op.effect).toBe('read');
+    }
+
+    const server = await startNeoDbWireTestServer();
+    cleanups.push(() => server.close());
+
+    const allowlist = new NeoDbServerOriginAllowlist(null, [server.origin]);
+    const store = new NeoDbConnectionStore(null, allowlist);
+    await store.save({
+      serverUrl: server.origin,
+      accessToken: server.accessToken,
+      username: server.username,
+    });
+
+    const mock = createMockIntegrationClient([
+      {
+        callId: 'call-mutate-1',
+        targetRef: 'target-neodb-1',
+        consumerRef: 'consumer-ai-agent',
+        consumerDisplayName: 'Test AI Agent',
+        operation: 'shelf.save_mark',
+        inputJson: JSON.stringify({ uuid: 'book-left-hand-01', rating_grade: 10 }),
+        inputAssets: [],
+      },
+      {
+        callId: 'call-delete-2',
+        targetRef: 'target-neodb-1',
+        consumerRef: 'consumer-ai-agent',
+        consumerDisplayName: 'Test AI Agent',
+        operation: 'shelf.delete_mark',
+        inputJson: JSON.stringify({ uuid: 'book-left-hand-01' }),
+        inputAssets: [],
+      },
+      {
+        callId: 'call-read-3',
+        targetRef: 'target-neodb-1',
+        consumerRef: 'consumer-ai-agent',
+        consumerDisplayName: 'Test AI Agent',
+        operation: SHELF_LIST_ITEMS_OP,
+        inputJson: JSON.stringify({ shelf_type: 'complete' }),
+        inputAssets: [],
+      },
+    ]);
+
+    const companion = new NeoDbShelfCompanion(mock.client, store, allowlist);
+    const servePromise = companion.serve();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    companion.stop();
+    await servePromise;
+
+    expect(mock.completions.find((c) => c.callId === 'call-mutate-1')?.errorCode).toBe(
+      'NEODB_OPERATION_UNAVAILABLE',
+    );
+    expect(mock.completions.find((c) => c.callId === 'call-delete-2')?.errorCode).toBe(
+      'NEODB_OPERATION_UNAVAILABLE',
+    );
+    expect(mock.completions.find((c) => c.callId === 'call-read-3')?.errorCode).toBe('');
+
+    // Verify ZERO mutating HTTP requests (POST/PUT/PATCH/DELETE) ever touched the NeoDB service
+    const mutatingRequests = server.requests.filter((r) =>
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method),
+    );
+    expect(mutatingRequests).toEqual([]);
   });
 });

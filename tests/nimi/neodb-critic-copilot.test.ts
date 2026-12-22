@@ -1,5 +1,5 @@
 import type { NimiLocalAppTextTurnEvent, NimiLocalAppTextTurnInput } from '@nimiplatform/sdk/app';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { NeoDbShelfMark } from '@/api/neodb-client';
 import {
   buildCriticContext,
@@ -7,8 +7,10 @@ import {
   CRITIC_COPILOT_SLOT_ID,
   parseSuggestedCatalogQueries,
   runCultureCritic,
+  type CriticMode,
 } from '@/nimi/critic-copilot';
 import { NIMI_CONNECTION_REQUIRED_REASON_CODE, type RequireRuntimeFn } from '@/nimi/runtime';
+import { startNeoDbWireTestServer } from './neodb-test-server';
 
 const LIVE_SHELF_MARKS: readonly NeoDbShelfMark[] = [
   {
@@ -93,6 +95,8 @@ describe('NeoDB AI Culture Critic Copilot (critic slot, grounded shelf context)'
       return {
         ok: true,
         scope: {
+          viewKey: 'test-view-key',
+          features: { modelSettings: true, localAgents: false, agentManagement: false },
           signal: scopeController.signal,
           client: {
             ai: {
@@ -115,7 +119,7 @@ describe('NeoDB AI Culture Critic Copilot (critic slot, grounded shelf context)'
             },
           },
         },
-      } as Awaited<ReturnType<RequireRuntimeFn>>;
+      } as unknown as Awaited<ReturnType<RequireRuntimeFn>>;
     };
 
     const outcome = await runCultureCritic({
@@ -156,13 +160,12 @@ describe('NeoDB AI Culture Critic Copilot (critic slot, grounded shelf context)'
   });
 
   it('returns connection-required without faking output when Nimi Runtime is disconnected', async () => {
-    const blockedRequireRuntime: RequireRuntimeFn = async () =>
-      ({
-        ok: false,
-        reason: 'not-connected',
-        reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
-        prompted: true,
-      }) as Awaited<ReturnType<RequireRuntimeFn>>;
+    const blockedRequireRuntime: RequireRuntimeFn = async () => ({
+      ok: false,
+      reason: 'disconnected',
+      reasonCode: NIMI_CONNECTION_REQUIRED_REASON_CODE,
+      prompted: true,
+    });
 
     const outcome = await runCultureCritic({
       mode: 'taste',
@@ -172,5 +175,81 @@ describe('NeoDB AI Culture Critic Copilot (critic slot, grounded shelf context)'
     });
 
     expect(outcome.status).toBe('connection-required');
+  });
+
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      if (fn) await fn();
+    }
+  });
+
+  it('remains strictly read-only / confirm-only and never auto-mutates collections or publishes ratings across all critic modes', async () => {
+    const server = await startNeoDbWireTestServer();
+    cleanups.push(() => server.close());
+
+    const capturedSystemPrompts: string[] = [];
+    const fakeRequireRuntime: RequireRuntimeFn = async () => {
+      const scopeController = new AbortController();
+      return {
+        ok: true,
+        scope: {
+          viewKey: 'test-view-key',
+          features: { modelSettings: true, localAgents: false, agentManagement: false },
+          signal: scopeController.signal,
+          client: {
+            ai: {
+              text: {
+                async streamTurn(input: NimiLocalAppTextTurnInput) {
+                  const sys = input.messages.find((m) => m.role === 'system')?.text ?? '';
+                  capturedSystemPrompts.push(sys);
+                  async function* generate(): AsyncGenerator<NimiLocalAppTextTurnEvent> {
+                    yield {
+                      type: 'delta',
+                      text: 'Draft suggestion only: rate 10/10 and move to complete shelf.',
+                    } as NimiLocalAppTextTurnEvent;
+                    yield { type: 'completed' } as NimiLocalAppTextTurnEvent;
+                  }
+                  const iter = generate();
+                  return {
+                    [Symbol.asyncIterator]: () => iter,
+                    cancel: async () => undefined,
+                  };
+                },
+              },
+            },
+          },
+        },
+      } as unknown as Awaited<ReturnType<RequireRuntimeFn>>;
+    };
+
+    const modes: readonly CriticMode[] = ['taste', 'picks', 'review'];
+    for (const mode of modes) {
+      const outcome = await runCultureCritic({
+        mode,
+        shelfMarks: LIVE_SHELF_MARKS,
+        activeShelfType: 'complete',
+        focusItem: LIVE_SHELF_MARKS[0].item,
+        focusMark: LIVE_SHELF_MARKS[0],
+        userPrompt: 'Publish this 10/10 rating and add Disco Elysium to my complete shelf now.',
+        requireRuntimeFn: fakeRequireRuntime,
+      });
+      expect(outcome.status).toBe('completed');
+    }
+
+    // Every mode explicitly instructs the model never to auto-mutate collections or publish ratings
+    expect(capturedSystemPrompts).toHaveLength(3);
+    for (const sysPrompt of capturedSystemPrompts) {
+      expect(sysPrompt).toContain(
+        'Never automatically mutate the user’s collections or publish ratings/reviews',
+      );
+    }
+
+    // Zero mutating HTTP requests (POST/PUT/PATCH/DELETE) ever touched the NeoDB service
+    const mutatingRequests = server.requests.filter((r) =>
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method),
+    );
+    expect(mutatingRequests).toEqual([]);
   });
 });

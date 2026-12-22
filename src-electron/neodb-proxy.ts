@@ -1,8 +1,11 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const NEODB_PROXY_PREFIX = '/_neodb_proxy';
 export const INTERNAL_NEODB_COMPANION_ORIGIN = 'https://neodb.invalid';
+export const NEODB_CONNECTION_ID_HEADER = 'x-neodb-connection-id';
+export const NEODB_CONNECTION_ID_QUERY_PARAM = '_neodb_cid';
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -12,6 +15,57 @@ function hasControlChars(value: string): boolean {
     }
   }
   return false;
+}
+
+function canonicalFileKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+const fileOperationQueues = new Map<string, Promise<unknown>>();
+
+function enqueueFileOperation<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const key = canonicalFileKey(filePath);
+  const previous = fileOperationQueues.get(key) ?? Promise.resolve();
+  const next = previous.then(task, task);
+  const cleanup = next
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .then(() => {
+      if (fileOperationQueues.get(key) === cleanup) {
+        fileOperationQueues.delete(key);
+      }
+    });
+  fileOperationQueues.set(key, cleanup);
+  return next;
+}
+
+async function serializedReadFile(filePath: string): Promise<string> {
+  return enqueueFileOperation(filePath, () => readFile(filePath, 'utf8'));
+}
+
+async function atomicWriteFile0600(filePath: string, content: string): Promise<void> {
+  await enqueueFileOperation(filePath, async () => {
+    const dir = path.dirname(filePath);
+    await mkdir(dir, { mode: 0o700, recursive: true });
+    const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
+    try {
+      await writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 });
+      await chmod(tempPath, 0o600).catch(() => undefined);
+      await rename(tempPath, filePath);
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+async function serializedRemoveFile(filePath: string): Promise<void> {
+  await enqueueFileOperation(filePath, async () => {
+    await rm(filePath, { force: true });
+  });
 }
 
 const BLOCKED_METADATA_HOSTS = new Set([
@@ -36,12 +90,41 @@ const ALLOWED_METHODS = new Set(['DELETE', 'GET', 'HEAD', 'PATCH', 'POST', 'PUT'
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECT_HOPS = 3;
 
-export const CREDENTIAL_REQUEST_HEADERS = ['authorization', 'cookie'] as const;
+export const CREDENTIAL_REQUEST_HEADERS = [
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'x-auth-token',
+  'x-access-token',
+  'x-csrf-token',
+  'x-neodb-token',
+] as const;
 
-const FORWARDED_REQUEST_HEADERS = [
+export const CREDENTIAL_QUERY_KEYS = new Set([
+  'access_token',
+  'api_key',
+  'apikey',
+  'auth',
+  'authorization',
+  'cookie',
+  'key',
+  'password',
+  'pw',
+  'secret',
+  'session',
+  'session_token',
+  'token',
+  'x-access-token',
+  'x-api-key',
+  'x-auth-token',
+  'x-neodb-token',
+  'x_api_key',
+]);
+
+const NON_CREDENTIAL_FORWARDED_HEADERS = [
   'accept',
   'accept-language',
-  ...CREDENTIAL_REQUEST_HEADERS,
   'cache-control',
   'content-type',
   'if-modified-since',
@@ -66,6 +149,17 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   'x-frame-options',
 ]);
 
+export type NeoDbReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+export interface NeoDbReconnectHint {
+  readonly serverUrl: string;
+  readonly username: string;
+  readonly reason: NeoDbReconnectReason;
+}
+
 export interface NeoDbSecretCipher {
   readonly isAvailable: () => boolean;
   readonly encrypt: (plaintext: string) => string;
@@ -81,6 +175,8 @@ export interface NeoDbConnectionProfile {
   readonly avatar: string | null;
   readonly profileUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
 }
 
 export interface NeoDbPublicConnectionProfile {
@@ -91,6 +187,8 @@ export interface NeoDbPublicConnectionProfile {
   readonly avatar: string | null;
   readonly profileUrl: string | null;
   readonly connectedAt: string;
+  readonly connectionId: string;
+  readonly sessionOnly: boolean;
 }
 
 export interface VerifiedNeoDbConnection {
@@ -106,7 +204,16 @@ export interface NeoDbProxyHandlerOptions {
   readonly allowlist: NeoDbServerOriginAllowlist;
   readonly fetchImpl?: typeof fetch;
   readonly getAccessTokenForOrigin?: (origin: string) => string | null | undefined;
+  readonly getActiveAuthHeaders?: (
+    origin: string,
+    connectionId?: string | null,
+  ) => Record<string, string> | null;
+  readonly getActiveConnectionId?: () => string | null;
+  readonly getActiveServerBasePath?: (origin: string) => string | null;
+  readonly getActiveServerOrigin?: () => string | null;
   readonly rendererOrigin: string;
+  readonly requireActiveAuth?: boolean;
+  readonly requireConnectionId?: boolean;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -114,6 +221,8 @@ export interface NeoDbProxyHandlerOptions {
 export interface ParsedNeoDbProxyTarget {
   readonly targetOrigin: string;
   readonly targetUrl: URL;
+  readonly canonicalPathSegments: readonly string[];
+  readonly canonicalPathname: string;
 }
 
 export class NeoDbProxyValidationError extends Error {
@@ -185,6 +294,129 @@ export function validateNeoDbServerOrigin(rawUrl: string): string {
   return parsed.origin;
 }
 
+export function parseCanonicalPathSegments(rawPathname: string): readonly string[] {
+  if (typeof rawPathname !== 'string' || hasControlChars(rawPathname)) {
+    throw new NeoDbProxyValidationError('Proxy target path contains control characters.', 400);
+  }
+  if (rawPathname.includes('\\')) {
+    throw new NeoDbProxyValidationError('Proxy target path contains forbidden characters.', 400);
+  }
+
+  const trimmedStart = rawPathname.startsWith('/') ? rawPathname.slice(1) : rawPathname;
+  if (trimmedStart === '') {
+    return [];
+  }
+
+  const rawSegments = trimmedStart.split('/');
+  const canonical: string[] = [];
+
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const rawSegment = rawSegments[i] ?? '';
+    if (rawSegment === '') {
+      if (i === rawSegments.length - 1) {
+        continue;
+      }
+      throw new NeoDbProxyValidationError('Proxy target path contains empty segments.', 400);
+    }
+
+    if (/%2f|%5c/iu.test(rawSegment)) {
+      throw new NeoDbProxyValidationError(
+        'Proxy target path segment contains encoded path separators.',
+        400,
+      );
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new NeoDbProxyValidationError(
+        'Proxy target path segment has invalid percent-encoding.',
+        400,
+      );
+    }
+
+    if (decoded.includes('\0') || hasControlChars(decoded)) {
+      throw new NeoDbProxyValidationError(
+        'Proxy target path segment contains control characters.',
+        400,
+      );
+    }
+
+    if (decoded.includes('/') || decoded.includes('\\')) {
+      throw new NeoDbProxyValidationError(
+        'Proxy target path segment contains forbidden path separators.',
+        400,
+      );
+    }
+
+    if (decoded === '.' || decoded === '..') {
+      throw new NeoDbProxyValidationError(
+        'Proxy target path must not contain dot traversal segments.',
+        400,
+      );
+    }
+
+    canonical.push(decoded);
+  }
+
+  return canonical;
+}
+
+function buildCanonicalPathname(segments: readonly string[]): string {
+  if (segments.length === 0) {
+    return '/';
+  }
+  return `/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`;
+}
+
+function isPathnameWithinBase(pathname: string, configuredBasePathname: string): boolean {
+  const segments = parseCanonicalPathSegments(pathname);
+  const baseSegments = parseCanonicalPathSegments(configuredBasePathname);
+  return (
+    segments.length >= baseSegments.length &&
+    baseSegments.every((seg, idx) => segments[idx] === seg)
+  );
+}
+
+export function stripQueryCredentials(url: URL): void {
+  const keysToDelete: string[] = [];
+  for (const key of url.searchParams.keys()) {
+    if (CREDENTIAL_QUERY_KEYS.has(key.toLowerCase())) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    url.searchParams.delete(key);
+  }
+}
+
+function stripCrossOriginQueryCredentials(sourceUrl: URL, targetUrl: URL): void {
+  const sourceCredentialValues = new Set<string>();
+  for (const [key, value] of sourceUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (!CREDENTIAL_QUERY_KEYS.has(lower) || !value) {
+      continue;
+    }
+    sourceCredentialValues.add(value);
+  }
+
+  const keysToDelete: string[] = [];
+  for (const [key, value] of targetUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (
+      lower === NEODB_CONNECTION_ID_QUERY_PARAM ||
+      CREDENTIAL_QUERY_KEYS.has(lower) ||
+      (value.length > 0 && sourceCredentialValues.has(value))
+    ) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    targetUrl.searchParams.delete(key);
+  }
+}
+
 export function normalizeNeoDbServerUrl(rawUrl: string): string {
   const origin = validateNeoDbServerOrigin(rawUrl);
   const parsed = new URL(rawUrl.trim());
@@ -193,8 +425,13 @@ export function normalizeNeoDbServerUrl(rawUrl: string): string {
       'NeoDB instance URL must not contain query parameters or hash fragments.',
     );
   }
-  const cleanSubpath = parsed.pathname.replace(/\/+$/u, '').replace(/\/api$/iu, '');
-  const subpath = cleanSubpath === '/' ? '' : cleanSubpath;
+  const canonicalSegments = parseCanonicalPathSegments(parsed.pathname);
+  const trimmedSegments =
+    canonicalSegments.length > 0 &&
+    canonicalSegments[canonicalSegments.length - 1]?.toLowerCase() === 'api'
+      ? canonicalSegments.slice(0, -1)
+      : canonicalSegments;
+  const subpath = trimmedSegments.length > 0 ? buildCanonicalPathname(trimmedSegments) : '';
   return `${origin}${subpath}`;
 }
 
@@ -209,12 +446,15 @@ export function toPublicConnectionProfile(
     avatar: profile.avatar,
     profileUrl: profile.profileUrl,
     connectedAt: profile.connectedAt,
+    connectionId: profile.connectionId,
+    sessionOnly: profile.sessionOnly,
   };
 }
 
 export class NeoDbServerOriginAllowlist {
   private readonly origins = new Set<string>();
   private readonly storageFilePath: null | string;
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(storageFilePath: null | string = null, initialUrls: readonly string[] = []) {
     this.storageFilePath = storageFilePath;
@@ -227,13 +467,24 @@ export class NeoDbServerOriginAllowlist {
     }
   }
 
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async allowOrigin(rawUrl: string): Promise<string> {
     const canonical = validateNeoDbServerOrigin(rawUrl);
-    if (!this.origins.has(canonical)) {
-      this.origins.add(canonical);
-      await this.persist();
-    }
-    return canonical;
+    return this.enqueue(async () => {
+      if (!this.origins.has(canonical)) {
+        this.origins.add(canonical);
+        await this.persist();
+      }
+      return canonical;
+    });
   }
 
   isAllowed(origin: string): boolean {
@@ -250,66 +501,70 @@ export class NeoDbServerOriginAllowlist {
   }
 
   async load(): Promise<void> {
-    if (!this.storageFilePath) {
-      return;
-    }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as { origins?: unknown };
-      if (!Array.isArray(parsed?.origins)) {
+    return this.enqueue(async () => {
+      if (!this.storageFilePath) {
         return;
       }
-      this.origins.clear();
-      for (const item of parsed.origins) {
-        if (typeof item !== 'string') {
-          continue;
+      try {
+        const raw = await serializedReadFile(this.storageFilePath);
+        const parsed = JSON.parse(raw) as { origins?: unknown };
+        if (!Array.isArray(parsed?.origins)) {
+          this.origins.clear();
+          return;
         }
-        try {
-          this.origins.add(validateNeoDbServerOrigin(item));
-        } catch {
-          // Skip invalid or retired origins.
+        this.origins.clear();
+        for (const item of parsed.origins) {
+          if (typeof item !== 'string') {
+            continue;
+          }
+          try {
+            this.origins.add(validateNeoDbServerOrigin(item));
+          } catch {
+            // Skip invalid or retired origins.
+          }
         }
+      } catch {
+        this.origins.clear();
       }
-    } catch {
-      // Allowlist file does not exist yet on fresh install.
-    }
+    });
   }
 
-  async syncOrigins(rawUrls: readonly string[]): Promise<readonly string[]> {
+  async syncOrigins(
+    rawUrls: readonly string[],
+    options: { readonly persistEmptyOnDisk?: boolean } = {},
+  ): Promise<readonly string[]> {
     const next = new Set<string>();
     for (const item of rawUrls) {
       if (typeof item !== 'string' || !item.trim()) {
         continue;
       }
-      try {
-        next.add(validateNeoDbServerOrigin(item));
-      } catch {
-        // Ignore invalid URL drafts.
+      next.add(validateNeoDbServerOrigin(item));
+    }
+    return this.enqueue(async () => {
+      this.origins.clear();
+      for (const origin of next) {
+        this.origins.add(origin);
       }
-    }
-    this.origins.clear();
-    for (const origin of next) {
-      this.origins.add(origin);
-    }
-    await this.persist();
-    return this.list();
+      await this.persist(options.persistEmptyOnDisk ? [] : undefined);
+      return this.list();
+    });
   }
 
   async clear(): Promise<void> {
-    this.origins.clear();
-    await this.persist();
+    return this.enqueue(async () => {
+      this.origins.clear();
+      await this.persist();
+    });
   }
 
-  private async persist(): Promise<void> {
+  private async persist(overrideOrigins?: readonly string[]): Promise<void> {
     if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    await writeFile(
+    const originsToPersist = overrideOrigins ?? this.list();
+    await atomicWriteFile0600(
       this.storageFilePath,
-      `${JSON.stringify({ origins: this.list() }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
+      `${JSON.stringify({ origins: originsToPersist }, null, 2)}\n`,
     );
   }
 }
@@ -327,12 +582,23 @@ interface StoredConnectionFilePayload {
 
 export class NeoDbConnectionStore {
   private profile: NeoDbConnectionProfile | null = null;
+  private reconnectHint: NeoDbReconnectHint | null = null;
+  private opQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly storageFilePath: string | null,
     private readonly allowlist: NeoDbServerOriginAllowlist,
     private readonly cipher?: NeoDbSecretCipher,
   ) {}
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(task, task);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   get(): NeoDbConnectionProfile | null {
     return this.profile;
@@ -342,8 +608,38 @@ export class NeoDbConnectionStore {
     return this.profile ? toPublicConnectionProfile(this.profile) : null;
   }
 
-  getAccessTokenForOrigin(origin: string): string | null {
+  getReconnectHint(): NeoDbReconnectHint | null {
+    return this.reconnectHint;
+  }
+
+  getActiveConnectionId(): string | null {
+    return this.profile?.connectionId ?? null;
+  }
+
+  getActiveServerOrigin(): string | null {
+    return this.profile?.serverOrigin ?? null;
+  }
+
+  getBasePathnameForOrigin(origin: string): string | null {
     if (!this.profile) {
+      return null;
+    }
+    try {
+      const canonical = validateNeoDbServerOrigin(origin);
+      if (canonical !== this.profile.serverOrigin) {
+        return null;
+      }
+      return new URL(this.profile.serverUrl).pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  getAccessTokenForOrigin(origin: string, connectionId?: string | null): string | null {
+    if (!this.profile || !this.profile.accessToken) {
+      return null;
+    }
+    if (connectionId !== undefined && connectionId !== null && connectionId !== this.profile.connectionId) {
       return null;
     }
     try {
@@ -354,78 +650,183 @@ export class NeoDbConnectionStore {
     }
   }
 
-  async load(): Promise<NeoDbConnectionProfile | null> {
-    if (!this.storageFilePath) {
-      return this.profile;
-    }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as StoredConnectionFilePayload;
-      const serverUrl = normalizeNeoDbServerUrl(
-        typeof parsed?.serverUrl === 'string' ? parsed.serverUrl : '',
-      );
-      const serverOrigin = new URL(serverUrl).origin;
-
-      let accessToken = '';
-      if (
-        typeof parsed?.accessTokenEncrypted === 'string' &&
-        parsed.accessTokenEncrypted.trim() &&
-        this.cipher?.isAvailable()
-      ) {
-        accessToken = validateNeoDbAccessToken(this.cipher.decrypt(parsed.accessTokenEncrypted));
-      } else if (typeof parsed?.accessToken === 'string' && parsed.accessToken.trim()) {
-        accessToken = validateNeoDbAccessToken(parsed.accessToken);
-      } else {
-        this.profile = null;
-        return null;
-      }
-
-      const username =
-        typeof parsed.username === 'string' && parsed.username.trim()
-          ? parsed.username.trim()
-          : '';
-      if (!username) {
-        this.profile = null;
-        return null;
-      }
-
-      this.profile = {
-        serverUrl,
-        serverOrigin,
-        accessToken,
-        username,
-        displayName:
-          typeof parsed.displayName === 'string' && parsed.displayName.trim()
-            ? parsed.displayName.trim()
-            : null,
-        avatar:
-          typeof parsed.avatar === 'string' && parsed.avatar.trim() ? parsed.avatar.trim() : null,
-        profileUrl:
-          typeof parsed.profileUrl === 'string' && parsed.profileUrl.trim()
-            ? parsed.profileUrl.trim()
-            : null,
-        connectedAt:
-          typeof parsed.connectedAt === 'string' && parsed.connectedAt.trim()
-            ? parsed.connectedAt.trim()
-            : new Date().toISOString(),
-      };
-      await this.allowlist.syncOrigins([serverOrigin]);
-      return this.profile;
-    } catch {
-      this.profile = null;
+  getAuthHeadersForOrigin(
+    origin: string,
+    connectionId?: string | null,
+  ): Record<string, string> | null {
+    const token = this.getAccessTokenForOrigin(origin, connectionId);
+    if (!token) {
       return null;
     }
+    return {
+      authorization: `Bearer ${token}`,
+    };
   }
 
-  async save(input: {
-    readonly serverUrl: string;
-    readonly accessToken: string;
-    readonly username: string;
-    readonly displayName?: string | null;
-    readonly avatar?: string | null;
-    readonly profileUrl?: string | null;
-    readonly connectedAt?: string;
-  }): Promise<NeoDbConnectionProfile> {
+  private async writeDiskPayload(payload: Record<string, unknown>): Promise<void> {
+    if (!this.storageFilePath) {
+      return;
+    }
+    await atomicWriteFile0600(this.storageFilePath, `${JSON.stringify(payload, null, 2)}\n`);
+  }
+
+  async load(): Promise<NeoDbConnectionProfile | null> {
+    return this.enqueue(async () => {
+      if (!this.storageFilePath) {
+        await this.allowlist.syncOrigins(this.profile ? [this.profile.serverOrigin] : []);
+        return this.profile;
+      }
+
+      let raw: string;
+      try {
+        raw = await serializedReadFile(this.storageFilePath);
+      } catch {
+        this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
+        return null;
+      }
+
+      try {
+        const parsed = JSON.parse(raw) as StoredConnectionFilePayload;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new NeoDbProxyValidationError('Stored NeoDB connection payload is invalid.');
+        }
+
+        const serverUrl = normalizeNeoDbServerUrl(
+          typeof parsed.serverUrl === 'string' ? parsed.serverUrl : '',
+        );
+        const serverOrigin = new URL(serverUrl).origin;
+        const username =
+          typeof parsed.username === 'string' && parsed.username.trim()
+            ? parsed.username.trim()
+            : '';
+        if (!username || hasControlChars(username)) {
+          throw new NeoDbProxyValidationError('Stored NeoDB username is invalid.');
+        }
+
+        const displayName =
+          typeof parsed.displayName === 'string' && parsed.displayName.trim()
+            ? parsed.displayName.trim()
+            : null;
+        const avatar =
+          typeof parsed.avatar === 'string' && parsed.avatar.trim() ? parsed.avatar.trim() : null;
+        const profileUrl =
+          typeof parsed.profileUrl === 'string' && parsed.profileUrl.trim()
+            ? parsed.profileUrl.trim()
+            : null;
+        const connectedAt =
+          typeof parsed.connectedAt === 'string' && parsed.connectedAt.trim()
+            ? parsed.connectedAt.trim()
+            : new Date().toISOString();
+
+        const hasLegacyPlaintext =
+          (typeof parsed.accessToken === 'string' && parsed.accessToken.trim().length > 0) ||
+          'accessToken' in parsed;
+        const hasEncryptedField =
+          typeof parsed.accessTokenEncrypted === 'string' &&
+          parsed.accessTokenEncrypted.trim().length > 0;
+
+        let decryptedToken: string | null = null;
+        if (hasEncryptedField && this.cipher?.isAvailable()) {
+          try {
+            decryptedToken = validateNeoDbAccessToken(
+              this.cipher.decrypt((parsed.accessTokenEncrypted as string).trim()),
+            );
+          } catch {
+            decryptedToken = null;
+          }
+        }
+
+        if (decryptedToken) {
+          if (hasLegacyPlaintext) {
+            await this.writeDiskPayload({
+              serverUrl,
+              accessTokenEncrypted: (parsed.accessTokenEncrypted as string).trim(),
+              username,
+              displayName,
+              avatar,
+              profileUrl,
+              connectedAt,
+            });
+          }
+
+          this.profile = {
+            serverUrl,
+            serverOrigin,
+            accessToken: decryptedToken,
+            username,
+            displayName,
+            avatar,
+            profileUrl,
+            connectedAt,
+            connectionId: randomUUID(),
+            sessionOnly: false,
+          };
+          this.reconnectHint = null;
+          await this.allowlist.syncOrigins([serverOrigin]);
+          return this.profile;
+        }
+
+        // Fail closed: NEVER accept plaintext accessToken from disk. Purge legacy plaintext immediately.
+        this.profile = null;
+        if (hasLegacyPlaintext) {
+          await this.writeDiskPayload({
+            serverUrl,
+            ...(hasEncryptedField
+              ? { accessTokenEncrypted: (parsed.accessTokenEncrypted as string).trim() }
+              : {}),
+            username,
+            displayName,
+            avatar,
+            profileUrl,
+            connectedAt,
+          });
+          this.reconnectHint = {
+            serverUrl,
+            username,
+            reason: 'legacy-plaintext-purged',
+          };
+        } else if (hasEncryptedField) {
+          this.reconnectHint = {
+            serverUrl,
+            username,
+            reason: 'encryption-unavailable',
+          };
+        } else {
+          this.reconnectHint = {
+            serverUrl,
+            username,
+            reason: 'session-only-reconnect',
+          };
+        }
+
+        await this.allowlist.syncOrigins([]);
+        return null;
+      } catch {
+        if (raw.includes('accessToken')) {
+          await serializedRemoveFile(this.storageFilePath).catch(() => undefined);
+        }
+        this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
+        return null;
+      }
+    });
+  }
+
+  async save(
+    input: {
+      readonly serverUrl: string;
+      readonly accessToken: string;
+      readonly username: string;
+      readonly displayName?: string | null;
+      readonly avatar?: string | null;
+      readonly profileUrl?: string | null;
+      readonly connectedAt?: string;
+    },
+    options: { readonly shouldCommit?: () => boolean } = {},
+  ): Promise<NeoDbConnectionProfile> {
     const serverUrl = normalizeNeoDbServerUrl(input.serverUrl);
     const serverOrigin = new URL(serverUrl).origin;
     const accessToken = validateNeoDbAccessToken(input.accessToken);
@@ -434,56 +835,149 @@ export class NeoDbConnectionStore {
       throw new NeoDbProxyValidationError('Verified NeoDB username is required.');
     }
 
-    const next: NeoDbConnectionProfile = {
-      serverUrl,
-      serverOrigin,
-      accessToken,
-      username,
-      displayName:
-        typeof input.displayName === 'string' && input.displayName.trim()
-          ? input.displayName.trim()
-          : null,
-      avatar: typeof input.avatar === 'string' && input.avatar.trim() ? input.avatar.trim() : null,
-      profileUrl:
-        typeof input.profileUrl === 'string' && input.profileUrl.trim()
-          ? input.profileUrl.trim()
-          : null,
-      connectedAt: input.connectedAt ?? new Date().toISOString(),
-    };
+    const displayName =
+      typeof input.displayName === 'string' && input.displayName.trim()
+        ? input.displayName.trim()
+        : null;
+    const avatar =
+      typeof input.avatar === 'string' && input.avatar.trim() ? input.avatar.trim() : null;
+    const profileUrl =
+      typeof input.profileUrl === 'string' && input.profileUrl.trim()
+        ? input.profileUrl.trim()
+        : null;
+    const connectedAt =
+      typeof input.connectedAt === 'string' && input.connectedAt.trim()
+        ? input.connectedAt.trim()
+        : new Date().toISOString();
 
-    this.profile = next;
-    await this.allowlist.syncOrigins([serverOrigin]);
+    return this.enqueue(async () => {
+      if (options.shouldCommit && !options.shouldCommit()) {
+        throw new NeoDbProxyValidationError(
+          'NeoDB connection change was superseded by a newer connect or disconnect request.',
+          409,
+        );
+      }
 
-    if (this.storageFilePath) {
-      const dir = path.dirname(this.storageFilePath);
-      await mkdir(dir, { mode: 0o700, recursive: true });
-      const encrypted = this.cipher?.isAvailable() ? this.cipher.encrypt(accessToken) : null;
-      const diskPayload = {
-        serverUrl: next.serverUrl,
-        ...(encrypted ? { accessTokenEncrypted: encrypted } : { accessToken: next.accessToken }),
-        username: next.username,
-        displayName: next.displayName,
-        avatar: next.avatar,
-        profileUrl: next.profileUrl,
-        connectedAt: next.connectedAt,
+      let encryptedToken: string | null = null;
+      if (this.cipher?.isAvailable()) {
+        try {
+          const candidate = this.cipher.encrypt(accessToken);
+          if (typeof candidate === 'string' && candidate.trim()) {
+            encryptedToken = candidate.trim();
+          }
+        } catch {
+          encryptedToken = null;
+        }
+      }
+      const sessionOnly = encryptedToken === null;
+
+      const next: NeoDbConnectionProfile = {
+        serverUrl,
+        serverOrigin,
+        accessToken,
+        username,
+        displayName,
+        avatar,
+        profileUrl,
+        connectedAt,
+        connectionId: randomUUID(),
+        sessionOnly,
       };
-      await writeFile(
-        this.storageFilePath,
-        `${JSON.stringify(diskPayload, null, 2)}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      );
-    }
 
-    return next;
+      if (this.storageFilePath) {
+        // NEVER persist plaintext accessToken to disk. When OS safeStorage encryption is
+        // unavailable, store only non-sensitive server metadata (overwriting any stale legacy
+        // plaintext token) and keep the Bearer token strictly in session-only process memory.
+        await this.writeDiskPayload({
+          serverUrl: next.serverUrl,
+          ...(encryptedToken ? { accessTokenEncrypted: encryptedToken } : {}),
+          username: next.username,
+          displayName: next.displayName,
+          avatar: next.avatar,
+          profileUrl: next.profileUrl,
+          connectedAt: next.connectedAt,
+        });
+      }
+
+      this.profile = next;
+      this.reconnectHint = null;
+      // Evict any prior server origin immediately; in session-only mode keep disk allowlist empty.
+      await this.allowlist.syncOrigins([serverOrigin], { persistEmptyOnDisk: sessionOnly });
+
+      return next;
+    });
   }
 
   async clear(): Promise<void> {
-    this.profile = null;
-    await this.allowlist.clear();
-    if (this.storageFilePath) {
-      await rm(this.storageFilePath, { force: true });
-    }
+    return this.enqueue(async () => {
+      this.profile = null;
+      this.reconnectHint = null;
+      await this.allowlist.clear();
+      if (this.storageFilePath) {
+        await serializedRemoveFile(this.storageFilePath);
+      }
+    });
   }
+}
+
+export interface NeoDbConnectionMutationTracker {
+  readonly nextEpoch: () => number;
+  readonly getEpoch: () => number;
+}
+
+export async function connectNeoDbInstance(options: {
+  readonly serverUrl: string;
+  readonly accessToken: string;
+  readonly connectionStore: NeoDbConnectionStore;
+  readonly rendererOrigin: string;
+  readonly epochTracker: NeoDbConnectionMutationTracker;
+  readonly verifyConnection?: typeof verifyNeoDbConnection;
+}): Promise<NeoDbPublicConnectionProfile & { readonly proxyBaseUrl: string }> {
+  const epoch = options.epochTracker.nextEpoch();
+  const verify = options.verifyConnection ?? verifyNeoDbConnection;
+  const verified = await verify({
+    serverUrl: options.serverUrl,
+    accessToken: options.accessToken,
+  });
+  if (epoch !== options.epochTracker.getEpoch()) {
+    throw new NeoDbProxyValidationError(
+      'NeoDB connection request was superseded by a newer connect or disconnect request.',
+      409,
+    );
+  }
+  const saved = await options.connectionStore.save(
+    {
+      serverUrl: verified.serverUrl,
+      accessToken: options.accessToken,
+      username: verified.username,
+      displayName: verified.displayName,
+      avatar: verified.avatar,
+      profileUrl: verified.profileUrl,
+    },
+    {
+      shouldCommit: () => epoch === options.epochTracker.getEpoch(),
+    },
+  );
+  if (epoch !== options.epochTracker.getEpoch()) {
+    throw new NeoDbProxyValidationError(
+      'NeoDB connection request was superseded by a newer connect or disconnect request.',
+      409,
+    );
+  }
+  const pub = toPublicConnectionProfile(saved);
+  return {
+    ...pub,
+    proxyBaseUrl: encodeNeoDbProxyBaseUrl(pub.serverUrl, options.rendererOrigin),
+  };
+}
+
+export async function disconnectNeoDbInstance(options: {
+  readonly connectionStore: NeoDbConnectionStore;
+  readonly epochTracker: NeoDbConnectionMutationTracker;
+}): Promise<{ readonly ok: true }> {
+  options.epochTracker.nextEpoch();
+  await options.connectionStore.clear();
+  return { ok: true };
 }
 
 export function encodeNeoDbProxyBaseUrl(rawServerUrl: string, proxyOrigin: string): string {
@@ -566,17 +1060,19 @@ export function parseNeoDbProxyRequestUrl(requestUrl: URL): ParsedNeoDbProxyTarg
 
   const targetOrigin = validateNeoDbServerOrigin(candidateBase.origin);
   const restSegments = segments.slice(2);
-  const restPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+  const rawRestPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+  const canonicalPathSegments = parseCanonicalPathSegments(rawRestPath);
+  const canonicalPathname = buildCanonicalPathname(canonicalPathSegments);
 
   const targetUrl = new URL(targetOrigin);
-  targetUrl.pathname = restPath;
+  targetUrl.pathname = canonicalPathname;
   targetUrl.search = requestUrl.search;
 
   if (targetUrl.origin !== targetOrigin) {
     throw new NeoDbProxyValidationError('Resolved target URL escaped target origin.');
   }
 
-  return { targetOrigin, targetUrl };
+  return { targetOrigin, targetUrl, canonicalPathSegments, canonicalPathname };
 }
 
 export async function handleNeoDbProxyRequest(
@@ -614,6 +1110,24 @@ export async function handleNeoDbProxyRequest(
     return Response.json({ error: message }, { status });
   }
 
+  // Extract internal connection correlation ID from header or query and ALWAYS strip the internal param.
+  const headerConnectionId = request.headers.get(NEODB_CONNECTION_ID_HEADER)?.trim() || null;
+  const queryConnectionId =
+    parsedTarget.targetUrl.searchParams.get(NEODB_CONNECTION_ID_QUERY_PARAM)?.trim() || null;
+  parsedTarget.targetUrl.searchParams.delete(NEODB_CONNECTION_ID_QUERY_PARAM);
+
+  if (
+    headerConnectionId !== null &&
+    queryConnectionId !== null &&
+    headerConnectionId !== queryConnectionId
+  ) {
+    return Response.json(
+      { error: 'Conflicting NeoDB session connection identifiers.' },
+      { status: 409 },
+    );
+  }
+  const suppliedConnectionId = headerConnectionId ?? queryConnectionId;
+
   if (!options.allowlist.isAllowed(parsedTarget.targetOrigin)) {
     return Response.json(
       { error: 'Target NeoDB instance origin is not authorized.' },
@@ -621,18 +1135,117 @@ export async function handleNeoDbProxyRequest(
     );
   }
 
+  if (options.getActiveServerOrigin) {
+    const activeOriginRaw = options.getActiveServerOrigin();
+    let canonicalActiveOrigin: string | null = null;
+    if (activeOriginRaw) {
+      try {
+        canonicalActiveOrigin = validateNeoDbServerOrigin(activeOriginRaw);
+      } catch {
+        canonicalActiveOrigin = null;
+      }
+    }
+    if (!canonicalActiveOrigin || canonicalActiveOrigin !== parsedTarget.targetOrigin) {
+      return Response.json(
+        { error: 'Target NeoDB instance origin does not match the selected server.' },
+        { status: 403 },
+      );
+    }
+  }
+
+  const isMutatingMethod = method !== 'GET' && method !== 'HEAD';
+  const checkConnectionIdMismatch = (): Response | null => {
+    if (!options.getActiveConnectionId) {
+      return null;
+    }
+    const activeConnectionId = options.getActiveConnectionId();
+    const enforceConnectionId = options.requireConnectionId !== false || isMutatingMethod;
+    if (
+      (enforceConnectionId &&
+        (!suppliedConnectionId ||
+          !activeConnectionId ||
+          suppliedConnectionId !== activeConnectionId)) ||
+      (!enforceConnectionId &&
+        suppliedConnectionId !== null &&
+        (!activeConnectionId || suppliedConnectionId !== activeConnectionId))
+    ) {
+      return Response.json(
+        {
+          error:
+            'NeoDB instance connection changed or was disconnected. Refresh before retrying.',
+        },
+        { status: 409 },
+      );
+    }
+    return null;
+  };
+
+  const initialConnectionMismatch = checkConnectionIdMismatch();
+  if (initialConnectionMismatch) {
+    return initialConnectionMismatch;
+  }
+
+  let configuredBasePathname: string | null = null;
+  if (options.getActiveServerBasePath) {
+    configuredBasePathname = options.getActiveServerBasePath(parsedTarget.targetOrigin);
+    if (
+      configuredBasePathname === null ||
+      !isPathnameWithinBase(parsedTarget.canonicalPathname, configuredBasePathname)
+    ) {
+      return Response.json(
+        { error: 'Target NeoDB request path is outside the selected server base path.' },
+        { status: 403 },
+      );
+    }
+  }
+
+  // Forward ONLY non-credential headers from the renderer; auth is injected solely in main process.
   const forwardedHeaders = new Headers();
-  for (const headerName of FORWARDED_REQUEST_HEADERS) {
+  for (const headerName of NON_CREDENTIAL_FORWARDED_HEADERS) {
     const value = request.headers.get(headerName);
     if (value && !hasControlChars(value)) {
       forwardedHeaders.set(headerName, value);
     }
   }
 
+  if (options.requireActiveAuth) {
+    stripQueryCredentials(parsedTarget.targetUrl);
+  }
+
   // Inject Bearer token inside the main process strictly for the configured NeoDB origin.
-  const storedToken = options.getAccessTokenForOrigin?.(parsedTarget.targetOrigin);
-  if (storedToken && !hasControlChars(storedToken)) {
-    forwardedHeaders.set('authorization', `Bearer ${storedToken}`);
+  let injectedAuthHeader = false;
+  if (options.getActiveAuthHeaders) {
+    const activeHeaders = options.getActiveAuthHeaders(
+      parsedTarget.targetOrigin,
+      suppliedConnectionId,
+    );
+    if (activeHeaders) {
+      for (const [key, value] of Object.entries(activeHeaders)) {
+        const trimmed = typeof value === 'string' ? value.trim() : '';
+        if (trimmed && !hasControlChars(trimmed)) {
+          forwardedHeaders.set(key, trimmed);
+          if (key.toLowerCase() === 'authorization') {
+            injectedAuthHeader = true;
+          }
+        }
+      }
+    }
+  } else if (options.getAccessTokenForOrigin) {
+    const storedToken = options.getAccessTokenForOrigin(parsedTarget.targetOrigin);
+    if (storedToken && !hasControlChars(storedToken)) {
+      forwardedHeaders.set('authorization', `Bearer ${storedToken}`);
+      injectedAuthHeader = true;
+    }
+  }
+
+  if (options.requireActiveAuth && !injectedAuthHeader) {
+    return Response.json(
+      {
+        error:
+          'No active NeoDB credentials are available for this origin. Connect to your NeoDB instance first.',
+      },
+      { status: 401 },
+    );
   }
 
   forwardedHeaders.set('accept-encoding', 'identity');
@@ -656,6 +1269,20 @@ export async function handleNeoDbProxyRequest(
 
   try {
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      const preFetchMismatch = checkConnectionIdMismatch();
+      if (preFetchMismatch) {
+        return preFetchMismatch;
+      }
+      if (options.getActiveServerOrigin && currentUrl.origin === parsedTarget.targetOrigin) {
+        const activeOriginNow = options.getActiveServerOrigin();
+        if (!activeOriginNow || activeOriginNow !== parsedTarget.targetOrigin) {
+          return Response.json(
+            { error: 'Target NeoDB instance origin does not match the selected server.' },
+            { status: 403 },
+          );
+        }
+      }
+
       upstream = await fetchImpl(currentUrl, {
         headers: forwardedHeaders,
         method: currentMethod,
@@ -683,7 +1310,15 @@ export async function handleNeoDbProxyRequest(
       let nextUrl: URL;
       try {
         nextUrl = new URL(locationHeader, currentUrl);
-        validateNeoDbServerOrigin(nextUrl.origin);
+        if (nextUrl.username || nextUrl.password) {
+          throw new NeoDbProxyValidationError(
+            'Upstream redirect target must not embed credentials.',
+            403,
+          );
+        }
+        validateNeoDbServerOrigin(nextUrl.href);
+        const canonicalNextSegments = parseCanonicalPathSegments(nextUrl.pathname);
+        nextUrl.pathname = buildCanonicalPathname(canonicalNextSegments);
       } catch (error) {
         const status = error instanceof NeoDbProxyValidationError ? error.statusCode : 403;
         return Response.json(
@@ -699,6 +1334,26 @@ export async function handleNeoDbProxyRequest(
         );
       }
 
+      const isCrossOriginRedirect =
+        nextUrl.origin !== currentUrl.origin || nextUrl.origin !== parsedTarget.targetOrigin;
+
+      if (isCrossOriginRedirect) {
+        if (upstream.status === 307 || upstream.status === 308) {
+          return Response.json(
+            { error: 'Upstream cross-origin 307/308 redirect is forbidden.' },
+            { status: 403 },
+          );
+        }
+      } else if (
+        configuredBasePathname !== null &&
+        !isPathnameWithinBase(nextUrl.pathname, configuredBasePathname)
+      ) {
+        return Response.json(
+          { error: 'Upstream redirect target escaped configured server base path.' },
+          { status: 403 },
+        );
+      }
+
       if (
         upstream.status === 303 ||
         ((upstream.status === 301 || upstream.status === 302) && currentMethod === 'POST')
@@ -708,7 +1363,7 @@ export async function handleNeoDbProxyRequest(
         forwardedHeaders.delete('content-type');
       }
 
-      if (nextUrl.origin !== currentUrl.origin) {
+      if (isCrossOriginRedirect) {
         if (currentBody !== undefined || (currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
           return Response.json(
             { error: 'Upstream cross-origin redirect with request body is forbidden.' },
@@ -718,6 +1373,7 @@ export async function handleNeoDbProxyRequest(
         for (const headerName of CREDENTIAL_REQUEST_HEADERS) {
           forwardedHeaders.delete(headerName);
         }
+        stripCrossOriginQueryCredentials(currentUrl, nextUrl);
       }
 
       currentUrl = nextUrl;
@@ -775,22 +1431,33 @@ export async function verifyNeoDbConnection(options: {
   readonly timeoutMs?: number;
 }): Promise<VerifiedNeoDbConnection> {
   const serverUrl = normalizeNeoDbServerUrl(options.serverUrl);
-  const serverOrigin = new URL(serverUrl).origin;
+  const parsedServer = new URL(serverUrl);
+  const serverOrigin = parsedServer.origin;
   const accessToken = validateNeoDbAccessToken(options.accessToken);
+  const verifyConnectionId = randomUUID();
 
   const allowlist = new NeoDbServerOriginAllowlist(null, [serverOrigin]);
   const proxyBase = encodeNeoDbProxyBaseUrl(serverUrl, INTERNAL_NEODB_COMPANION_ORIGIN);
   const proxyOptions: NeoDbProxyHandlerOptions = {
     allowlist,
     fetchImpl: options.fetchImpl,
-    getAccessTokenForOrigin: (origin) => (origin === serverOrigin ? accessToken : null),
+    getActiveAuthHeaders: (origin) =>
+      origin === serverOrigin ? { authorization: `Bearer ${accessToken}` } : null,
+    getActiveConnectionId: () => verifyConnectionId,
+    getActiveServerBasePath: (origin) => (origin === serverOrigin ? parsedServer.pathname : null),
+    getActiveServerOrigin: () => serverOrigin,
     rendererOrigin: INTERNAL_NEODB_COMPANION_ORIGIN,
+    requireActiveAuth: true,
+    requireConnectionId: true,
     timeoutMs: options.timeoutMs ?? 15_000,
   };
 
   const meRes = await handleNeoDbProxyRequest(
     new Request(`${proxyBase}/api/me`, {
-      headers: { accept: 'application/json' },
+      headers: {
+        accept: 'application/json',
+        [NEODB_CONNECTION_ID_HEADER]: verifyConnectionId,
+      },
       method: 'GET',
     }),
     proxyOptions,

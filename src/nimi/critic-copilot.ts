@@ -208,6 +208,7 @@ export function buildCriticMessages(options: {
     'You are NeoDB Culture Critic Copilot.',
     'Ground every observation strictly in the live NeoDB shelf items and metadata provided below.',
     'Never invent ratings, shelf states, or personal history that was not supplied.',
+    'Never automatically mutate the user’s collections or publish ratings/reviews; all outputs are read-only suggestions or drafts requiring explicit user review and action.',
     modeInstructions[options.mode],
   ].join('\n');
 
@@ -305,6 +306,7 @@ export async function runCultureCritic(options: {
   const requireFn = options.requireRuntimeFn ?? requireNimiRuntime;
   const runtime = await requireFn({
     feature: 'Culture Critic Copilot',
+    action: 'ai',
     slotId: CRITIC_COPILOT_SLOT_ID,
     ...(options.signal ? { signal: options.signal } : {}),
   });

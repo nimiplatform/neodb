@@ -14,16 +14,30 @@ import { NeoDbLogo } from './NeoDbLogo';
 import type {
   NeoDbHostConnectionInfo,
   NeoDbHostVerifiedInfo,
+  NeoDbReconnectHint,
 } from '@/nimi-elements';
 
 interface ConnectInstanceViewProps {
   readonly initialServerUrl?: string;
+  readonly reconnectHint?: NeoDbReconnectHint | null;
   readonly onConnected: (connection: NeoDbHostConnectionInfo) => void;
   readonly onCancelSwitch?: () => void;
 }
 
+function formatReconnectNotice(hint: NeoDbReconnectHint): string {
+  switch (hint.reason) {
+    case 'legacy-plaintext-purged':
+      return 'A previously stored unencrypted Personal Access Token was removed for security. Re-enter your Bearer token to reconnect.';
+    case 'encryption-unavailable':
+      return 'Your saved Personal Access Token could not be decrypted because OS credential encryption is unavailable. Re-enter your Bearer token to connect for this session only.';
+    case 'session-only-reconnect':
+      return 'Your previous connection was session-only (your Bearer token was kept in memory only and not written to disk). Re-enter your token to reconnect.';
+  }
+}
+
 export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
   initialServerUrl = '',
+  reconnectHint = null,
   onConnected,
   onCancelSwitch,
 }) => {
@@ -120,6 +134,21 @@ export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
         </div>
 
         <form onSubmit={handleConnect} className="space-y-4">
+          {reconnectHint && !onCancelSwitch && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 p-3 rounded-lg text-xs"
+              style={{
+                backgroundColor: 'var(--nd-amber-soft)',
+                color: 'var(--nd-amber)',
+                border: '1px solid color-mix(in srgb, var(--nd-amber) 35%, transparent)',
+              }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="leading-relaxed">{formatReconnectNotice(reconnectHint)}</div>
+            </div>
+          )}
+
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label
@@ -304,10 +333,12 @@ export const ConnectInstanceView: React.FC<ConnectInstanceViewProps> = ({
         >
           <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--nd-accent)' }} />
           <p className="m-0 leading-relaxed">
-            Your Bearer token is stored locally inside the Nimi desktop profile (OS{' '}
-            <code className="nd-mono">safeStorage</code> when available) and injected strictly by
-            the scoped main-process proxy only for this NeoDB origin. No Django/Postgres server is
-            bundled and no fake demo shelf is preloaded.
+            Your Bearer token is encrypted via OS <code className="nd-mono">safeStorage</code> with
+            serialized atomic <code className="nd-mono">0600</code> writes inside the Nimi desktop
+            profile and injected strictly by the scoped main-process proxy only for this NeoDB
+            origin and session. It is never persisted in plaintext — if OS encryption is
+            unavailable, your token stays in memory for this session only. No Django/Postgres
+            server is bundled and no fake demo shelf is preloaded.
           </p>
         </div>
       </div>

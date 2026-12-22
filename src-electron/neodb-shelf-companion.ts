@@ -4,6 +4,7 @@ import {
   encodeNeoDbProxyBaseUrl,
   handleNeoDbProxyRequest,
   INTERNAL_NEODB_COMPANION_ORIGIN,
+  NEODB_CONNECTION_ID_HEADER,
   type NeoDbConnectionStore,
   type NeoDbServerOriginAllowlist,
 } from './neodb-proxy.js';
@@ -278,6 +279,9 @@ export class NeoDbShelfCompanion {
   }
 
   async serve(): Promise<void> {
+    if (this.lifetime.signal.aborted) {
+      return;
+    }
     const registration = await this.integration.registerProvider({
       integrationId: NEODB_SHELF_INTEGRATION_ID,
       displayName: NEODB_SHELF_INTEGRATION_DISPLAY_NAME,
@@ -342,13 +346,22 @@ export class NeoDbShelfCompanion {
     const callProxy = async (apiPath: string): Promise<Response> => {
       const req = new Request(`${proxyBase}${apiPath}`, {
         method: 'GET',
-        headers: { accept: 'application/json' },
+        headers: {
+          accept: 'application/json',
+          [NEODB_CONNECTION_ID_HEADER]: connection.connectionId,
+        },
       });
       return handleNeoDbProxyRequest(req, {
         allowlist: this.allowlist,
         fetchImpl: this.fetchImpl,
-        getAccessTokenForOrigin: (origin) => this.connectionStore.getAccessTokenForOrigin(origin),
+        getActiveAuthHeaders: (origin) =>
+          this.connectionStore.getAuthHeadersForOrigin(origin, connection.connectionId),
+        getActiveConnectionId: () => this.connectionStore.getActiveConnectionId(),
+        getActiveServerBasePath: (origin) => this.connectionStore.getBasePathnameForOrigin(origin),
+        getActiveServerOrigin: () => this.connectionStore.getActiveServerOrigin(),
         rendererOrigin: INTERNAL_NEODB_COMPANION_ORIGIN,
+        requireActiveAuth: true,
+        requireConnectionId: true,
         signal,
         timeoutMs: 20_000,
       });
